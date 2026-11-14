@@ -14,4 +14,9 @@ test -x "$HOME/.config/omarchy-rebuild/rebuild.sh" || fail "rebuild.sh not execu
 grep -q '^#!/usr/bin/env bash' "$HOME/.config/omarchy-rebuild/rebuild.sh" || fail "shebang"
 status="$("$CLI" status --json)"
 echo "$status" | jq -e '.ok == true' >/dev/null || fail "status ok"
+python3 "$ROOT/test/test_security.py" || fail "security tests"
+mode=$(stat -c '%a' "$HOME/.config/omarchy-rebuild/manifest.json")
+[[ $mode == 600 ]] || fail "manifest mode $mode"
+sdir=$(stat -c '%a' "$HOME/.config/omarchy-rebuild")
+[[ $sdir == 700 ]] || fail "config dir mode $sdir"
 echo "OK"

@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 HOME = Path.home()
 CONFIG_DIR = HOME / ".config" / "omarchy-rebuild"
@@ -197,11 +197,37 @@ def plugin_list() -> list[dict]:
     return data if isinstance(data, list) else []
 
 
+def sanitize_git_url(url: str) -> str:
+    """Drop userinfo/tokens. Do not expand url.insteadOf rewrites."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        return url
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if host and ":" in host and parts.port is None:
+        host = f"[{host}]"
+    elif parts.port:
+        host = f"{host}:{parts.port}"
+    scheme = parts.scheme.lower()
+    if scheme in ("http", "https", "git") or parts.password:
+        netloc = host
+    elif parts.username:
+        netloc = f"{parts.username}@{host}"
+    else:
+        netloc = host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 def plugin_git_url(plugin_id: str) -> str:
     path = HOME / ".config" / "omarchy" / "plugins" / plugin_id
     if not (path / ".git").exists():
         return ""
-    return run(["git", "-C", str(path), "remote", "get-url", "origin"])
+    # config --get is the stored remote, without url.insteadOf expansion
+    # (git remote get-url applies rewrites and can embed tokens).
+    raw = run(["git", "-C", str(path), "config", "--get", "remote.origin.url"])
+    return sanitize_git_url(raw)
 
 
 def load_user_config() -> dict:
@@ -221,12 +247,60 @@ def export_dir() -> Path | None:
     return Path(os.path.expanduser(str(raw)))
 
 
-def write_private(path: Path, text: str, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, mode)
-    tmp.replace(path)
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def open_dir(path: Path, *, create: bool = False, private: bool = False) -> int:
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    if private:
+        os.chmod(path, 0o700)
+    real = os.path.realpath(path)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    return os.open(real, flags)
+
+
+def write_in_dir(dirfd: int, name: str, data: bytes, mode: int) -> None:
+    """Write name in dirfd via O_EXCL temp + rename. Replaces a dest symlink; never follows it."""
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise ValueError("invalid destination name")
+    tmp = f".{name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600, dir_fd=dirfd)
+    try:
+        os.fchmod(fd, stat.S_IMODE(mode))
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+
+
+def write_private(path: Path, text: str, mode: int = 0o600) -> None:
+    ensure_private_dir(path.parent)
+    dirfd = open_dir(path.parent, private=True)
+    try:
+        write_in_dir(dirfd, path.name, text.encode("utf-8"), mode)
+    finally:
+        os.close(dirfd)
 
 
 def build_scan() -> dict:
@@ -398,14 +472,13 @@ def render_script(payload: dict) -> str:
 
 
 def persist(payload: dict) -> dict:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(CONFIG_DIR)
+    ensure_private_dir(STATE_DIR)
     text = json.dumps(payload, indent=2) + "\n"
-    write_private(MANIFEST_PATH, text)
-    write_private(STATUS_PATH, text)
+    write_private(MANIFEST_PATH, text, mode=0o600)
+    write_private(STATUS_PATH, text, mode=0o600)
     script = render_script(payload)
-    write_private(SCRIPT_PATH, script, mode=0o755)
-    os.chmod(SCRIPT_PATH, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    write_private(SCRIPT_PATH, script, mode=0o700)
     payload = dict(payload)
     payload["script"] = script
     return payload
@@ -461,21 +534,25 @@ def cmd_export() -> int:
     if not SCRIPT_PATH.is_file() or not MANIFEST_PATH.is_file():
         cmd_scan()
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(MANIFEST_PATH, dest / "manifest.json")
-    shutil.copy2(SCRIPT_PATH, dest / "rebuild.sh")
-    host = os.uname().nodename
-    (dest / "README.txt").write_text(
-        f"Omarchy rebuild extras for host {host}\n"
-        "Run rebuild.sh on a fresh Omarchy install after the ISO.\n"
-        "This does not restore /etc, /boot, or home.\n",
-        encoding="utf-8",
-    )
+    dirfd = open_dir(dest, create=True, private=False)
+    try:
+        write_in_dir(dirfd, "manifest.json", MANIFEST_PATH.read_bytes(), 0o600)
+        write_in_dir(dirfd, "rebuild.sh", SCRIPT_PATH.read_bytes(), 0o700)
+        host = os.uname().nodename
+        readme = (
+            f"Omarchy rebuild extras for host {host}\n"
+            "Run rebuild.sh on a fresh Omarchy install after the ISO.\n"
+            "This does not restore /etc, /boot, or home.\n"
+        )
+        write_in_dir(dirfd, "README.txt", readme.encode("utf-8"), 0o600)
+    finally:
+        os.close(dirfd)
     print(str(dest))
     return 0
 
 
 def cmd_open() -> int:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(CONFIG_DIR)
     subprocess.Popen(
         ["xdg-open", str(CONFIG_DIR)],
         stdout=subprocess.DEVNULL,

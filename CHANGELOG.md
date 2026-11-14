@@ -1,0 +1,7 @@
+# Changelog
+
+## 1.0.1
+
+- Export writes each file through an `O_EXCL` temp in the destination directory and an atomic rename, so a preplanted dest symlink is replaced instead of followed.
+- Plugin git remotes come from `git config --get remote.origin.url` (no `url.insteadOf` expansion). HTTP(S) userinfo/tokens are stripped before they are written to the recipe.
+- Recipe directories are `0700`; `manifest.json` / `status.json` are `0600`; `rebuild.sh` is `0700`.

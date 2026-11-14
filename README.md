@@ -48,12 +48,16 @@ Click the wrench in the bar. The panel lists extras and can:
 
 Right-click the icon to scan without opening the panel.
 
-Written files:
+Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 
 ```
 ~/.config/omarchy-rebuild/manifest.json
 ~/.config/omarchy-rebuild/rebuild.sh
 ```
+
+Export replaces a pre-existing destination name (including a planted symlink)
+rather than writing through it. Git remotes in the recipe have URL userinfo
+stripped and are read without `url.insteadOf` expansion.
 
 Optional export destination:
 
