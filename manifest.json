@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "ricardo.rebuild",
+  "name": "Rebuild",
+  "version": "1.0.0",
+  "author": "Ricardo Amaral",
+  "description": "Track Omarchy extras and copy a rebuild recipe",
+  "homepage": "https://github.com/ricardozulian/omarchy-rebuild",
+  "license": "MIT",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Rebuild",
+    "description": "Track extra installs and copy a rebuild recipe",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

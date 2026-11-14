@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Inventory extras on this Omarchy machine and write a rebuild recipe.
+
+status --json reads the last scan (cheap; the bar can poll it).
+scan walks pacman, plugins, and known omarchy-install fingerprints, then
+writes ~/.config/omarchy-rebuild/{manifest.json,rebuild.sh}.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_DIR = HOME / ".config" / "omarchy-rebuild"
+STATE_DIR = HOME / ".local" / "state" / "omarchy-rebuild"
+MANIFEST_PATH = CONFIG_DIR / "manifest.json"
+SCRIPT_PATH = CONFIG_DIR / "rebuild.sh"
+STATUS_PATH = STATE_DIR / "status.json"
+USER_CONFIG_PATH = CONFIG_DIR / "config.json"
+
+CORE_SKIP = {
+    "amd-ucode",
+    "base",
+    "base-devel",
+    "efibootmgr",
+    "intel-ucode",
+    "limine",
+    "linux",
+    "linux-firmware",
+    "linux-headers",
+    "linux-lts",
+    "linux-omarchy",
+    "linux-omarchy-headers",
+    "mkinitcpio",
+    "omarchy",
+    "omarchy-dev",
+    "omarchy-keyring",
+    "omarchy-settings",
+    "omarchy-settings-dev",
+    "openssh",
+    "plymouth",
+    "sudo",
+}
+
+# First matching present package emits the installer once. Remaining extras
+# become omarchy pkg add / pkg aur add.
+INSTALLS = [
+    {"id": "service-1password", "label": "1Password", "command": "omarchy install service 1password",
+     "packages": ["1password", "1password-cli"]},
+    {"id": "service-dropbox", "label": "Dropbox", "command": "omarchy install service dropbox",
+     "packages": ["dropbox"]},
+    {"id": "service-nordvpn", "label": "NordVPN", "command": "omarchy install service nordvpn",
+     "packages": ["nordvpn-bin"]},
+    {"id": "service-once", "label": "ONCE", "command": "omarchy install service once",
+     "packages": ["once-bin"]},
+    {"id": "service-signal", "label": "Signal", "command": "omarchy install service signal",
+     "packages": ["signal-desktop"]},
+    {"id": "service-slack", "label": "Slack", "command": "omarchy install service slack",
+     "packages": ["slack-desktop", "slack-electron"]},
+    {"id": "service-spotify", "label": "Spotify", "command": "omarchy install service spotify",
+     "packages": ["spotify"]},
+    {"id": "service-sunshine", "label": "Sunshine", "command": "omarchy install service sunshine",
+     "packages": ["sunshine"]},
+    {"id": "service-tailscale", "label": "Tailscale", "command": "omarchy install service tailscale",
+     "packages": ["tailscale"]},
+    {"id": "editor-vscode", "label": "VS Code", "command": "omarchy install editor vscode",
+     "packages": ["visual-studio-code-bin"]},
+    {"id": "editor-zed", "label": "Zed", "command": "omarchy install editor zed",
+     "packages": ["zed"]},
+    {"id": "editor-helix", "label": "Helix", "command": "omarchy install editor helix",
+     "packages": ["helix"]},
+    {"id": "editor-emacs", "label": "Emacs", "command": "omarchy install editor emacs",
+     "packages": ["omarchy-emacs"]},
+    {"id": "dictation-superwhisper", "label": "Superwhisper",
+     "command": "omarchy install dictation superwhisper",
+     "packages": ["superwhisper-bin"], "plugins": ["superwhisper.panel"]},
+    {"id": "dictation-voxtype", "label": "Voxtype", "command": "omarchy install dictation voxtype",
+     "packages": ["voxtype-bin"]},
+    {"id": "ai-claude", "label": "Claude", "command": "omarchy install ai claude",
+     "packages": ["claude-desktop"]},
+    {"id": "ai-chatgpt", "label": "ChatGPT", "command": "omarchy install ai chatgpt",
+     "packages": ["openai-codex-desktop"]},
+    {"id": "ai-hermes", "label": "Hermes", "command": "omarchy install ai hermes",
+     "packages": ["hermes-desktop"]},
+    {"id": "browser-chrome", "label": "Google Chrome", "command": "omarchy install browser chrome",
+     "packages": ["google-chrome"]},
+    {"id": "browser-brave", "label": "Brave", "command": "omarchy install browser brave",
+     "packages": ["brave-bin"]},
+    {"id": "browser-brave-origin", "label": "Brave Origin",
+     "command": "omarchy install browser brave-origin", "packages": ["brave-origin-bin"]},
+    {"id": "browser-edge", "label": "Edge", "command": "omarchy install browser edge",
+     "packages": ["microsoft-edge-stable-bin"]},
+    {"id": "browser-firefox", "label": "Firefox", "command": "omarchy install browser firefox",
+     "packages": ["firefox"]},
+    {"id": "browser-zen", "label": "Zen", "command": "omarchy install browser zen",
+     "packages": ["zen-browser-bin"]},
+    {"id": "gaming-steam", "label": "Steam", "command": "omarchy install gaming steam",
+     "packages": ["steam"]},
+    {"id": "gaming-lutris", "label": "Lutris", "command": "omarchy install gaming lutris",
+     "packages": ["lutris"]},
+    {"id": "gaming-heroic", "label": "Heroic", "command": "omarchy install gaming heroic",
+     "packages": ["heroic-games-launcher-bin"]},
+    {"id": "gaming-retroarch", "label": "RetroArch", "command": "omarchy install gaming retroarch",
+     "packages": ["retroarch"]},
+    {"id": "terminal-alacritty", "label": "Alacritty", "command": "omarchy install terminal alacritty",
+     "packages": ["alacritty"]},
+    {"id": "terminal-ghostty", "label": "Ghostty", "command": "omarchy install terminal ghostty",
+     "packages": ["ghostty"]},
+    {"id": "terminal-kitty", "label": "Kitty", "command": "omarchy install terminal kitty",
+     "packages": ["kitty"]},
+]
+
+
+def run(cmd: list[str], timeout: int = 20) -> str:
+    try:
+        proc = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip()
+
+
+def omarchy_path() -> Path:
+    env = os.environ.get("OMARCHY_PATH", "").strip()
+    if env:
+        return Path(env)
+    return Path("/usr/share/omarchy")
+
+
+def iso_packages() -> set[str]:
+    names: set[str] = set()
+    dirs = [omarchy_path() / "install", Path("/usr/share/omarchy/install")]
+    seen: set[Path] = set()
+    for install_dir in dirs:
+        try:
+            resolved = install_dir.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not install_dir.is_dir():
+            continue
+        seen.add(resolved)
+        for path in sorted(install_dir.glob("*.packages")):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for raw in text.splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                names.add(line.split()[0])
+    return names
+
+
+def explicit_packages() -> list[str]:
+    out = run(["pacman", "-Qqe"])
+    return [line for line in out.splitlines() if line]
+
+
+def foreign_packages() -> set[str]:
+    out = run(["pacman", "-Qqm"])
+    return {line for line in out.splitlines() if line}
+
+
+def installed_set() -> set[str]:
+    out = run(["pacman", "-Qq"])
+    return {line for line in out.splitlines() if line}
+
+
+def current_channel() -> str:
+    return run(["omarchy", "channel", "current"]) or "unknown"
+
+
+def current_version() -> str:
+    return run(["omarchy", "version"]) or ""
+
+
+def current_theme() -> str:
+    return run(["omarchy", "theme", "current"]) or ""
+
+
+def plugin_list() -> list[dict]:
+    raw = run(["omarchy", "plugin", "list", "--json"])
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def plugin_git_url(plugin_id: str) -> str:
+    path = HOME / ".config" / "omarchy" / "plugins" / plugin_id
+    if not (path / ".git").exists():
+        return ""
+    return run(["git", "-C", str(path), "remote", "get-url", "origin"])
+
+
+def load_user_config() -> dict:
+    if not USER_CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(USER_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def export_dir() -> Path | None:
+    raw = load_user_config().get("export_dir") or os.environ.get("OMARCHY_REBUILD_EXPORT_DIR")
+    if not raw:
+        return None
+    return Path(os.path.expanduser(str(raw)))
+
+
+def write_private(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, mode)
+    tmp.replace(path)
+
+
+def build_scan() -> dict:
+    iso = iso_packages()
+    explicit = explicit_packages()
+    foreign = foreign_packages()
+    installed = installed_set()
+    channel = current_channel()
+    version = current_version()
+    theme = current_theme()
+    plugins = plugin_list()
+
+    covered_packages: set[str] = set()
+    covered_plugins: set[str] = set()
+    items: list[dict] = []
+    commands: list[str] = []
+
+    if channel and channel != "unknown":
+        cmd = f"omarchy channel set {channel}"
+        items.append({
+            "kind": "channel",
+            "id": "channel",
+            "label": "Release channel",
+            "detail": channel,
+            "command": cmd,
+        })
+        commands.append(cmd)
+
+    if theme:
+        items.append({
+            "kind": "theme",
+            "id": "theme",
+            "label": "Theme",
+            "detail": theme,
+            "command": f"omarchy theme set {theme}",
+        })
+
+    for spec in INSTALLS:
+        present = [pkg for pkg in spec["packages"] if pkg in installed]
+        if not present:
+            continue
+        items.append({
+            "kind": "install",
+            "id": spec["id"],
+            "label": spec["label"],
+            "detail": spec["command"],
+            "command": spec["command"],
+            "packages": present,
+        })
+        commands.append(spec["command"])
+        covered_packages.update(spec["packages"])
+        covered_plugins.update(spec.get("plugins") or [])
+
+    extra_explicit: list[str] = []
+    skipped_core: list[str] = []
+    for pkg in explicit:
+        if pkg in iso or pkg in covered_packages:
+            continue
+        if pkg in CORE_SKIP:
+            skipped_core.append(pkg)
+            continue
+        extra_explicit.append(pkg)
+
+    repo_pkgs = [p for p in extra_explicit if p not in foreign]
+    aur_pkgs = [p for p in extra_explicit if p in foreign]
+    for pkg in extra_explicit:
+        origin = "aur" if pkg in foreign else "repo"
+        cmd = (
+            f"omarchy pkg aur add {pkg}" if origin == "aur"
+            else f"omarchy pkg add {pkg}"
+        )
+        items.append({
+            "kind": "package",
+            "id": pkg,
+            "label": pkg,
+            "detail": "AUR or local package" if origin == "aur" else "extra package",
+            "command": cmd,
+            "origin": origin,
+        })
+    if repo_pkgs:
+        commands.append("omarchy pkg add " + " ".join(repo_pkgs))
+    if aur_pkgs:
+        commands.append("omarchy pkg aur add " + " ".join(aur_pkgs))
+
+    third_party = [p for p in plugins if not p.get("firstParty")]
+    for plugin in third_party:
+        pid = str(plugin.get("id") or "")
+        if not pid or pid in covered_plugins or pid == "ricardo.rebuild":
+            continue
+        url = plugin_git_url(pid)
+        name = str(plugin.get("name") or pid)
+        if url:
+            cmd = f"omarchy plugin add {url}"
+            detail = url
+        else:
+            cmd = f"# plugin {pid} has no git remote; copy ~/.config/omarchy/plugins/{pid}"
+            detail = "no git remote"
+        items.append({
+            "kind": "plugin",
+            "id": pid,
+            "label": name,
+            "detail": detail,
+            "command": cmd,
+            "enabled": bool(plugin.get("enabled")),
+        })
+        if url:
+            commands.append(cmd)
+            if plugin.get("enabled"):
+                commands.append(f"omarchy plugin enable {pid}")
+
+    extra_count = sum(1 for it in items if it["kind"] in ("install", "package", "plugin"))
+    payload = {
+        "ok": True,
+        "scanned_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "hostname": os.uname().nodename,
+        "omarchy_version": version,
+        "channel": channel,
+        "omarchy_path": str(omarchy_path()),
+        "theme": theme,
+        "extra_count": extra_count,
+        "commands": commands,
+        "items": items,
+        "packages": extra_explicit,
+        "repo_packages": repo_pkgs,
+        "aur_packages": aur_pkgs,
+        "skipped_core": skipped_core,
+        "files": {
+            "manifest": str(MANIFEST_PATH),
+            "script": str(SCRIPT_PATH),
+        },
+    }
+    return payload
+
+
+def render_script(payload: dict) -> str:
+    lines = [
+        "#!/usr/bin/env bash",
+        "# Rebuild extras for host %s" % payload.get("hostname", ""),
+        "# Generated %s" % payload.get("scanned_at", ""),
+        "# Omarchy %s  channel %s" % (
+            payload.get("omarchy_version", ""),
+            payload.get("channel", ""),
+        ),
+        "# This does not restore /etc, /boot, or home. Pair with a volume backup and a home backup.",
+        "set -euo pipefail",
+        "",
+    ]
+    path = payload.get("omarchy_path") or ""
+    if path and path != "/usr/share/omarchy":
+        lines += [
+            "# This machine ran a linked Omarchy checkout:",
+            f"#   {path}",
+            "",
+        ]
+    theme = payload.get("theme") or ""
+    if theme:
+        lines += [
+            f"# Theme was {theme} (custom themes live in ~/.config/omarchy/themes).",
+            "",
+        ]
+    commands = payload.get("commands") or []
+    if not commands:
+        lines.append("echo 'Nothing extra to install.'")
+    else:
+        for cmd in commands:
+            lines.append(cmd)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def persist(payload: dict) -> dict:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2) + "\n"
+    write_private(MANIFEST_PATH, text)
+    write_private(STATUS_PATH, text)
+    script = render_script(payload)
+    write_private(SCRIPT_PATH, script, mode=0o755)
+    os.chmod(SCRIPT_PATH, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    payload = dict(payload)
+    payload["script"] = script
+    return payload
+
+
+def load_status() -> dict | None:
+    if not STATUS_PATH.is_file() and not MANIFEST_PATH.is_file():
+        return None
+    path = STATUS_PATH if STATUS_PATH.is_file() else MANIFEST_PATH
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def cmd_scan() -> dict:
+    return persist(build_scan())
+
+
+def cmd_status() -> dict:
+    cached = load_status()
+    if cached:
+        cached["ok"] = True
+        cached["cached"] = True
+        return cached
+    payload = cmd_scan()
+    payload["cached"] = False
+    return payload
+
+
+def cmd_copy() -> int:
+    if not SCRIPT_PATH.is_file():
+        cmd_scan()
+    text = SCRIPT_PATH.read_text(encoding="utf-8")
+    try:
+        subprocess.run(["wl-copy"], input=text, text=True, check=True)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        sys.stdout.write(text)
+        return 1
+    print("copied")
+    return 0
+
+
+def cmd_export() -> int:
+    dest = export_dir()
+    if dest is None:
+        print(
+            "Set export_dir in ~/.config/omarchy-rebuild/config.json "
+            '(for example {"export_dir": "/mnt/backup/omarchy/rebuild"})',
+            file=sys.stderr,
+        )
+        return 1
+    if not SCRIPT_PATH.is_file() or not MANIFEST_PATH.is_file():
+        cmd_scan()
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(MANIFEST_PATH, dest / "manifest.json")
+    shutil.copy2(SCRIPT_PATH, dest / "rebuild.sh")
+    host = os.uname().nodename
+    (dest / "README.txt").write_text(
+        f"Omarchy rebuild extras for host {host}\n"
+        "Run rebuild.sh on a fresh Omarchy install after the ISO.\n"
+        "This does not restore /etc, /boot, or home.\n",
+        encoding="utf-8",
+    )
+    print(str(dest))
+    return 0
+
+
+def cmd_open() -> int:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        ["xdg-open", str(CONFIG_DIR)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    print(str(CONFIG_DIR))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    json_mode = False
+    if "--json" in args:
+        json_mode = True
+        args = [a for a in args if a != "--json"]
+    cmd = args[0] if args else "status"
+
+    if cmd in ("-h", "--help", "help"):
+        print(
+            "omarchy-rebuild status [--json]\n"
+            "omarchy-rebuild scan [--json]\n"
+            "omarchy-rebuild copy\n"
+            "omarchy-rebuild export\n"
+            "omarchy-rebuild open"
+        )
+        return 0
+
+    if cmd == "status":
+        payload = cmd_status()
+        print(json.dumps(payload, indent=None if json_mode else 2))
+        return 0 if payload.get("ok") else 1
+    if cmd == "scan":
+        payload = cmd_scan()
+        print(json.dumps(payload, indent=None if json_mode else 2))
+        return 0
+    if cmd == "copy":
+        return cmd_copy()
+    if cmd == "export":
+        return cmd_export()
+    if cmd == "open":
+        return cmd_open()
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

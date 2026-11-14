@@ -1,0 +1,19 @@
+{
+  "tooltip.ready": "Rebuild — %1 extras",
+  "tooltip.empty": "Rebuild — nothing extra",
+  "tooltip.scanning": "Rebuild — scanning…",
+  "panel.title": "Rebuild recipe",
+  "panel.caption": {
+    "one": "%1 extra besides the ISO",
+    "other": "%1 extras besides the ISO"
+  },
+  "panel.empty": "Nothing extra beyond a stock Omarchy install",
+  "panel.channel": "Channel %1",
+  "action.refresh": "Refresh",
+  "action.copy": "Copy rebuild script",
+  "action.copied": "Copied",
+  "action.export": "Export recipe",
+  "action.exported": "Exported",
+  "action.exportFailed": "Set export_dir in config",
+  "action.open": "Open recipe folder"
+}
