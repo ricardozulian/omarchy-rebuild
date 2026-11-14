@@ -7,8 +7,10 @@ writes ~/.config/omarchy-rebuild/{manifest.json,rebuild.sh}.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -218,6 +220,34 @@ def sanitize_git_url(url: str) -> str:
     else:
         netloc = host
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+_URL_RE = re.compile(r"(https?://[^\s\"']+|ssh://[^\s\"']+|git://[^\s\"']+)")
+
+
+def sanitize_text(text: str) -> str:
+    if not text:
+        return text
+    return _URL_RE.sub(lambda m: sanitize_git_url(m.group(0)), text)
+
+
+def sanitize_payload(payload: dict) -> dict:
+    data = copy.deepcopy(payload)
+    cmds = data.get("commands")
+    if isinstance(cmds, list):
+        data["commands"] = [sanitize_text(c) if isinstance(c, str) else c for c in cmds]
+    items = data.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            for key in ("command", "detail"):
+                val = item.get(key)
+                if isinstance(val, str):
+                    item[key] = sanitize_text(val)
+    if isinstance(data.get("script"), str):
+        data["script"] = sanitize_text(data["script"])
+    return data
 
 
 def plugin_git_url(plugin_id: str) -> str:
@@ -494,12 +524,66 @@ def load_status() -> dict | None:
         return None
 
 
+def _chmod(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode, follow_symlinks=False)
+    except (OSError, NotImplementedError, TypeError):
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def lock_down_existing() -> None:
+    """Owner-only modes on leftover recipe/cache from older plugin versions."""
+    for d in (CONFIG_DIR, STATE_DIR):
+        if d.is_dir():
+            _chmod(d, 0o700)
+    for path, mode in (
+        (MANIFEST_PATH, 0o600),
+        (STATUS_PATH, 0o600),
+        (SCRIPT_PATH, 0o700),
+        (USER_CONFIG_PATH, 0o600),
+    ):
+        if path.is_file() or path.is_symlink():
+            _chmod(path, mode)
+
+
+def _group_other_bits(path: Path) -> bool:
+    try:
+        return bool(stat.S_IMODE(os.stat(path).st_mode) & 0o077)
+    except OSError:
+        return False
+
+
+def cache_world_accessible() -> bool:
+    for d in (CONFIG_DIR, STATE_DIR):
+        if d.is_dir() and _group_other_bits(d):
+            return True
+    for path in (MANIFEST_PATH, STATUS_PATH, SCRIPT_PATH, USER_CONFIG_PATH):
+        if path.is_file() and _group_other_bits(path):
+            return True
+    return False
+
+
+def harden_cache(payload: dict | None) -> dict | None:
+    """Run on status (bar startup poll): lock modes and strip secrets without a scan."""
+    lock_down_existing()
+    if not isinstance(payload, dict):
+        return payload
+    clean = sanitize_payload(payload)
+    if clean != payload or cache_world_accessible():
+        clean = persist(clean)
+        lock_down_existing()
+    return clean
+
+
 def cmd_scan() -> dict:
-    return persist(build_scan())
+    return persist(sanitize_payload(build_scan()))
 
 
 def cmd_status() -> dict:
-    cached = load_status()
+    cached = harden_cache(load_status())
     if cached:
         cached["ok"] = True
         cached["cached"] = True
@@ -510,6 +594,7 @@ def cmd_status() -> dict:
 
 
 def cmd_copy() -> int:
+    harden_cache(load_status())
     if not SCRIPT_PATH.is_file():
         cmd_scan()
     text = SCRIPT_PATH.read_text(encoding="utf-8")
@@ -531,6 +616,7 @@ def cmd_export() -> int:
             file=sys.stderr,
         )
         return 1
+    harden_cache(load_status())
     if not SCRIPT_PATH.is_file() or not MANIFEST_PATH.is_file():
         cmd_scan()
     dest.mkdir(parents=True, exist_ok=True)

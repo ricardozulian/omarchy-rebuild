@@ -57,7 +57,9 @@ Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 
 Export replaces a pre-existing destination name (including a planted symlink)
 rather than writing through it. Git remotes in the recipe have URL userinfo
-stripped and are read without `url.insteadOf` expansion.
+stripped and are read without `url.insteadOf` expansion. Opening the widget or
+the bar's status poll also tightens leftover world-readable files from older
+versions and redacts credentials already stored in them.
 
 Optional export destination:
 

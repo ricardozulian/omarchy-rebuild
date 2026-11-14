@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- `status` (the bar startup poll) now locks leftover recipe/cache directories and files to owner-only and rewrites any stored Git userinfo, so an upgrade no longer leaves world-readable secrets until the next scan.
+
 ## 1.0.1
 
 - Export writes each file through an `O_EXCL` temp in the destination directory and an atomic rename, so a preplanted dest symlink is replaced instead of followed.

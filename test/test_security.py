@@ -141,5 +141,63 @@ class WriteNoFollow(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
 
 
+class StaleCacheHarden(unittest.TestCase):
+    def test_status_hardens_without_scan(self):
+        import json
+
+        m = load_mod()
+        with tempfile.TemporaryDirectory() as raw:
+            cfg = Path(raw) / "cfg"
+            st = Path(raw) / "st"
+            cfg.mkdir()
+            st.mkdir()
+            os.chmod(cfg, 0o755)
+            os.chmod(st, 0o755)
+            dirty = {
+                "ok": True,
+                "extra_count": 1,
+                "commands": [
+                    "omarchy plugin add https://ghp_SECRET@github.com/acme/p.git"
+                ],
+                "items": [
+                    {
+                        "kind": "plugin",
+                        "command": "omarchy plugin add https://ghp_SECRET@github.com/acme/p.git",
+                        "detail": "https://ghp_SECRET@github.com/acme/p.git",
+                    }
+                ],
+            }
+            man = cfg / "manifest.json"
+            sta = st / "status.json"
+            script = cfg / "rebuild.sh"
+            man.write_text(json.dumps(dirty), encoding="utf-8")
+            sta.write_text(json.dumps(dirty), encoding="utf-8")
+            script.write_text(
+                "omarchy plugin add https://ghp_SECRET@github.com/acme/p.git\n",
+                encoding="utf-8",
+            )
+            os.chmod(man, 0o644)
+            os.chmod(sta, 0o644)
+            os.chmod(script, 0o755)
+            m.CONFIG_DIR = cfg
+            m.STATE_DIR = st
+            m.MANIFEST_PATH = man
+            m.STATUS_PATH = sta
+            m.SCRIPT_PATH = script
+            m.USER_CONFIG_PATH = cfg / "config.json"
+            out = m.cmd_status()
+            blob = json.dumps(out)
+            self.assertNotIn("ghp_SECRET", blob)
+            self.assertNotIn("ghp_SECRET", man.read_text(encoding="utf-8"))
+            self.assertNotIn("ghp_SECRET", sta.read_text(encoding="utf-8"))
+            self.assertNotIn("ghp_SECRET", script.read_text(encoding="utf-8"))
+            self.assertTrue(out.get("cached"))
+            self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(st.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(man.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(sta.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o700)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
