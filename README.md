@@ -7,8 +7,12 @@ It tracks:
 
 - the Omarchy release channel (`stable`, `rc`, `edge`, `dev`)
 - extras from the Install menu (`omarchy install …`)
-- extra pacman packages (repo and AUR/local)
+- extra pacman packages (repo and AUR/local), with description and version
 - third-party shell plugins that have a git remote
+
+Stock packages come from the live channel's `install/*.packages` files
+(`$OMARCHY_PATH`, then `/usr/share/omarchy` only if the live tree has none).
+A package the current ISO dropped, then you installed by hand, is an extra.
 
 It does **not** restore `/etc`, `/boot`, or home. Pair it with a volume backup
 and a home backup.

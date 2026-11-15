@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -129,35 +130,62 @@ def run(cmd: list[str], timeout: int = 20) -> str:
     return proc.stdout.strip()
 
 
+PACKAGED_OMARCHY = Path("/usr/share/omarchy")
+DESC_MAX = 140
+
+
 def omarchy_path() -> Path:
     env = os.environ.get("OMARCHY_PATH", "").strip()
     if env:
-        return Path(env)
-    return Path("/usr/share/omarchy")
+        p = Path(env)
+        if p.is_dir():
+            return p
+    which = shutil.which("omarchy")
+    if which:
+        root = Path(which).resolve().parent.parent
+        if (root / "install").is_dir():
+            return root
+    return PACKAGED_OMARCHY
+
+
+def _has_package_lists(install_dir: Path) -> bool:
+    try:
+        return install_dir.is_dir() and any(install_dir.glob("*.packages"))
+    except OSError:
+        return False
+
+
+def iso_install_dir() -> Path:
+    """Package lists for the channel this machine is on, not a union with an older ISO.
+
+    Unioning /usr/share/omarchy hid extras that the live tree dropped (Nautilus
+    after the folio migration). Packaged lists are the fallback when the live
+    tree has no *.packages files.
+    """
+    primary = omarchy_path() / "install"
+    if _has_package_lists(primary):
+        return primary
+    packaged = PACKAGED_OMARCHY / "install"
+    if _has_package_lists(packaged):
+        return packaged
+    return primary
 
 
 def iso_packages() -> set[str]:
     names: set[str] = set()
-    dirs = [omarchy_path() / "install", Path("/usr/share/omarchy/install")]
-    seen: set[Path] = set()
-    for install_dir in dirs:
+    install_dir = iso_install_dir()
+    if not install_dir.is_dir():
+        return names
+    for path in sorted(install_dir.glob("*.packages")):
         try:
-            resolved = install_dir.resolve()
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if resolved in seen or not install_dir.is_dir():
-            continue
-        seen.add(resolved)
-        for path in sorted(install_dir.glob("*.packages")):
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        for raw in text.splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
                 continue
-            for raw in text.splitlines():
-                line = raw.split("#", 1)[0].strip()
-                if not line:
-                    continue
-                names.add(line.split()[0])
+            names.add(line.split()[0])
     return names
 
 
@@ -174,6 +202,80 @@ def foreign_packages() -> set[str]:
 def installed_set() -> set[str]:
     out = run(["pacman", "-Qq"])
     return {line for line in out.splitlines() if line}
+
+
+def _clip_desc(text: str) -> str:
+    desc = " ".join((text or "").split())
+    if len(desc) > DESC_MAX:
+        return desc[: DESC_MAX - 3].rstrip() + "..."
+    return desc
+
+
+def format_package_detail(origin: str, version: str, description: str) -> str:
+    src = "AUR/local" if origin == "aur" else "Arch"
+    tail = f"{src} {version}".strip() if version else src
+    desc = _clip_desc(description)
+    if desc:
+        return f"{desc} · {tail}"
+    return tail
+
+
+def _parse_qi(text: str) -> dict[str, dict[str, str]]:
+    records: dict[str, dict[str, str]] = {}
+    current = ""
+    field = ""
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not current or not field:
+            return
+        value = " ".join(" ".join(buf).split())
+        if field == "Version":
+            records[current]["version"] = value
+        elif field == "Description":
+            records[current]["description"] = value
+
+    for raw in text.splitlines():
+        if raw.startswith("Name") and ":" in raw:
+            flush()
+            current = raw.split(":", 1)[1].strip()
+            records[current] = {}
+            field = ""
+            buf = []
+            continue
+        if current and raw[:1] not in (" ", "\t") and ":" in raw:
+            flush()
+            field = raw.split(":", 1)[0].strip()
+            buf = [raw.split(":", 1)[1].strip()]
+            continue
+        if current and field and (raw.startswith(" ") or raw.startswith("\t")):
+            buf.append(raw.strip())
+    flush()
+    return records
+
+
+def package_records(names: list[str]) -> dict[str, dict[str, str]]:
+    records: dict[str, dict[str, str]] = {n: {} for n in names}
+    if not names:
+        return records
+    out = run(["expac", "-Q", "%n\t%v\t%d", "--", *names])
+    if out:
+        for line in out.splitlines():
+            bits = line.split("\t", 2)
+            name = bits[0] if bits else ""
+            if name not in records:
+                continue
+            records[name] = {
+                "version": bits[1] if len(bits) > 1 else "",
+                "description": bits[2] if len(bits) > 2 else "",
+            }
+        return records
+    qi = run(["pacman", "-Qi", "--", *names], timeout=40)
+    parsed = _parse_qi(qi)
+    for name, rec in parsed.items():
+        if name in records:
+            records[name] = rec
+    return records
 
 
 def current_channel() -> str:
@@ -241,7 +343,7 @@ def sanitize_payload(payload: dict) -> dict:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            for key in ("command", "detail"):
+            for key in ("command", "detail", "description"):
                 val = item.get(key)
                 if isinstance(val, str):
                     item[key] = sanitize_text(val)
@@ -334,6 +436,7 @@ def write_private(path: Path, text: str, mode: int = 0o600) -> None:
 
 
 def build_scan() -> dict:
+    iso_dir = iso_install_dir()
     iso = iso_packages()
     explicit = explicit_packages()
     foreign = foreign_packages()
@@ -396,8 +499,12 @@ def build_scan() -> dict:
 
     repo_pkgs = [p for p in extra_explicit if p not in foreign]
     aur_pkgs = [p for p in extra_explicit if p in foreign]
+    records = package_records(extra_explicit)
     for pkg in extra_explicit:
         origin = "aur" if pkg in foreign else "repo"
+        rec = records.get(pkg) or {}
+        description = rec.get("description") or ""
+        pkg_version = rec.get("version") or ""
         cmd = (
             f"omarchy pkg aur add {pkg}" if origin == "aur"
             else f"omarchy pkg add {pkg}"
@@ -406,9 +513,11 @@ def build_scan() -> dict:
             "kind": "package",
             "id": pkg,
             "label": pkg,
-            "detail": "AUR or local package" if origin == "aur" else "extra package",
+            "detail": format_package_detail(origin, pkg_version, description),
             "command": cmd,
             "origin": origin,
+            "version": pkg_version,
+            "description": _clip_desc(description),
         })
     if repo_pkgs:
         commands.append("omarchy pkg add " + " ".join(repo_pkgs))
@@ -449,6 +558,7 @@ def build_scan() -> dict:
         "omarchy_version": version,
         "channel": channel,
         "omarchy_path": str(omarchy_path()),
+        "iso_source": str(iso_dir),
         "theme": theme,
         "extra_count": extra_count,
         "commands": commands,

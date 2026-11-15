@@ -15,6 +15,7 @@ grep -q '^#!/usr/bin/env bash' "$HOME/.config/omarchy-rebuild/rebuild.sh" || fai
 status="$("$CLI" status --json)"
 echo "$status" | jq -e '.ok == true' >/dev/null || fail "status ok"
 python3 "$ROOT/test/test_security.py" || fail "security tests"
+python3 "$ROOT/test/test_scan.py" || fail "scan tests"
 mode=$(stat -c '%a' "$HOME/.config/omarchy-rebuild/manifest.json")
 [[ $mode == 600 ]] || fail "manifest mode $mode"
 sdir=$(stat -c '%a' "$HOME/.config/omarchy-rebuild")

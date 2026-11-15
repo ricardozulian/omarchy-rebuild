@@ -12,7 +12,7 @@ Panel {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color foreground: Commons.Color.popups.text
   readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property color dimmer: Qt.darker(foreground, 2.2)
@@ -55,7 +55,7 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.bar.iconFont
         renderType: Text.NativeRendering
-        color: RebuildStore.extraCount > 0 ? root.foreground : Qt.darker(root.foreground, 1.9)
+        color: RebuildStore.extraCount > 0 ? barForeground : Qt.darker(barForeground, 1.9)
       }
     }
 
@@ -73,7 +73,7 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
 
-    readonly property int desiredWidth: Style.space(300)
+    readonly property int desiredWidth: Style.space(360)
     contentWidth: Math.min(desiredWidth,
                            panel.availableCardWidth > 0 ? panel.availableCardWidth : desiredWidth)
     contentHeight: panel.fittedContentHeight(mainColumn.implicitHeight, Style.space(520))
@@ -164,7 +164,7 @@ Panel {
                 visible: String(modelData.detail || "") !== ""
                 text: String(modelData.detail || "")
                 textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
+                wrapMode: Text.WordWrap
                 color: root.dimmer
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption

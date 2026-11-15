@@ -6,7 +6,7 @@ Item {
   id: root
 
   property string label: ""
-  property color foreground: Commons.Color.foreground
+  property color foreground: Commons.Color.popups.text
   property string fontFamily: Style.font.family
   property bool destructive: false
   property bool hasCursor: false

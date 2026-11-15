@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- ISO baseline is the live channel's `install/*.packages` (packaged `/usr/share/omarchy` only if that tree has none). A hand-reinstalled Nautilus after the folio migration is an extra.
+- Extra package rows show the pacman description, origin (Arch vs AUR/local), and version instead of repeating "extra package".
+
 ## 1.0.2
 
 - `status` (the bar startup poll) now locks leftover recipe/cache directories and files to owner-only and rewrites any stored Git userinfo, so an upgrade no longer leaves world-readable secrets until the next scan.
