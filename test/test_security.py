@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shlex
 import stat
 import subprocess
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin" / "omarchy-rebuild"
@@ -55,6 +57,31 @@ class SanitizeGitUrl(unittest.TestCase):
         self.assertEqual(
             s("ssh://git:hunter2@example.com/acme/p.git"),
             "ssh://example.com/acme/p.git",
+        )
+
+
+class ShellQuotedRecipe(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_plugin_url_with_metacharacters_is_one_argument(self):
+        url = "https://github.com/acme/p.git;reboot"
+        line = self.m.shell_join(["omarchy", "plugin", "add", url])
+        self.assertEqual(shlex.split(line), ["omarchy", "plugin", "add", url])
+        script = self.m.render_script({"commands": [line], "hostname": "teal"})
+        self.assertNotIn("add https://github.com/acme/p.git;reboot", script)
+        self.assertIn(line, script)
+
+    def test_scp_url_and_dollar_paren_stay_data(self):
+        url = "git@github.com:acme/p.git$(id)"
+        line = self.m.shell_join(["omarchy", "plugin", "add", url])
+        self.assertEqual(shlex.split(line), ["omarchy", "plugin", "add", url])
+
+    def test_package_names_quoted_in_batch_add(self):
+        line = self.m.shell_join(["omarchy", "pkg", "add", "nautilus", "foo;bar"])
+        self.assertEqual(
+            shlex.split(line),
+            ["omarchy", "pkg", "add", "nautilus", "foo;bar"],
         )
 
 
@@ -185,7 +212,9 @@ class StaleCacheHarden(unittest.TestCase):
             m.STATUS_PATH = sta
             m.SCRIPT_PATH = script
             m.USER_CONFIG_PATH = cfg / "config.json"
-            out = m.cmd_status()
+            m.SYSTEMD_DIR = cfg / "systemd"
+            with patch.object(m, "ensure_timer"):
+                out = m.cmd_status()
             blob = json.dumps(out)
             self.assertNotIn("ghp_SECRET", blob)
             self.assertNotIn("ghp_SECRET", man.read_text(encoding="utf-8"))

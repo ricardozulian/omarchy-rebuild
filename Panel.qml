@@ -128,8 +128,19 @@ Panel {
         Text {
           width: parent.width
           visible: RebuildStore.channel !== ""
-          bottomPadding: visible ? Style.space(8) : 0
+          bottomPadding: visible ? Style.space(4) : 0
           text: strings.t("panel.channel").arg(RebuildStore.channel)
+          textFormat: Text.PlainText
+          color: root.dimmer
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
+        Text {
+          width: parent.width
+          visible: RebuildStore.schedule !== ""
+          bottomPadding: visible ? Style.space(8) : 0
+          text: strings.t("panel.schedule").arg(RebuildStore.schedule)
           textFormat: Text.PlainText
           color: root.dimmer
           font.family: root.fontFamily

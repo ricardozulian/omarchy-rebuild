@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.5
+
+- Generated `rebuild.sh` quotes every argument (`shlex.quote`), so a plugin git remote with `;`, `$()`, or spaces cannot run as extra shell commands.
+
+## 1.0.4
+
+- Daily full scan at 04:00 via a systemd user timer (`Persistent=true`, ~10 minute random delay). Opening the widget or the bar status poll writes and enables the units. Override with `"schedule"` in `~/.config/omarchy-rebuild/config.json`.
+
 ## 1.0.3
 
 - ISO baseline is the live channel's `install/*.packages` (packaged `/usr/share/omarchy` only if that tree has none). A hand-reinstalled Nautilus after the folio migration is an extra.

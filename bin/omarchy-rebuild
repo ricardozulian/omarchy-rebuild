@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -26,6 +27,11 @@ MANIFEST_PATH = CONFIG_DIR / "manifest.json"
 SCRIPT_PATH = CONFIG_DIR / "rebuild.sh"
 STATUS_PATH = STATE_DIR / "status.json"
 USER_CONFIG_PATH = CONFIG_DIR / "config.json"
+SYSTEMD_DIR = HOME / ".config" / "systemd" / "user"
+TIMER_UNIT = "omarchy-rebuild.timer"
+SERVICE_UNIT = "omarchy-rebuild.service"
+DEFAULT_SCHEDULE = "*-*-* 04:00:00"
+PLUGIN_CLI = Path(__file__).resolve()
 
 CORE_SKIP = {
     "amd-ucode",
@@ -301,6 +307,11 @@ def plugin_list() -> list[dict]:
     return data if isinstance(data, list) else []
 
 
+def shell_join(argv: list[str]) -> str:
+    """One shell line; each argument is quoted so metacharacters stay data."""
+    return " ".join(shlex.quote(part) for part in argv)
+
+
 def sanitize_git_url(url: str) -> str:
     """Drop userinfo/tokens. Do not expand url.insteadOf rewrites."""
     url = (url or "").strip()
@@ -379,6 +390,108 @@ def export_dir() -> Path | None:
     return Path(os.path.expanduser(str(raw)))
 
 
+def schedule() -> str:
+    raw = load_user_config().get("schedule")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or any(c in text for c in "\n\r"):
+        return DEFAULT_SCHEDULE
+    return text
+
+
+def schedule_display(cal: str | None = None) -> str:
+    cal = cal or schedule()
+    parts = cal.split()
+    if len(parts) >= 2 and ":" in parts[-1]:
+        return ":".join(parts[-1].split(":")[:2])
+    return cal
+
+
+def _service_path() -> str:
+    parts = [str(HOME / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    bindir = omarchy_path() / "bin"
+    if bindir.is_dir():
+        parts.insert(0, str(bindir))
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return ":".join(out)
+
+
+def service_unit_text() -> str:
+    env = [f"PATH={_service_path()}"]
+    op = omarchy_path()
+    if op != PACKAGED_OMARCHY:
+        env.append(f"OMARCHY_PATH={op}")
+    env_lines = "".join(f"Environment={line}\n" for line in env)
+    return (
+        "[Unit]\n"
+        "Description=Scan Omarchy extras for a rebuild recipe\n"
+        "Documentation=https://github.com/ricardozulian/omarchy-rebuild\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"{env_lines}"
+        f"ExecStart={PLUGIN_CLI} scan --json\n"
+        "Nice=10\n"
+        "TimeoutStartSec=5min\n"
+    )
+
+
+def timer_unit_text() -> str:
+    return (
+        "[Unit]\n"
+        "Description=Daily Rebuild extras scan\n"
+        "\n"
+        "[Timer]\n"
+        f"OnCalendar={schedule()}\n"
+        "Persistent=true\n"
+        "RandomizedDelaySec=10m\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+
+
+def write_unit(name: str, content: str) -> bool:
+    SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
+    path = SYSTEMD_DIR / name
+    existing = ""
+    try:
+        if path.is_file() and not path.is_symlink():
+            existing = path.read_text(encoding="utf-8")
+    except OSError:
+        existing = ""
+    if existing == content:
+        return False
+    dirfd = open_dir(SYSTEMD_DIR, create=True, private=False)
+    try:
+        write_in_dir(dirfd, name, content.encode("utf-8"), 0o644)
+    finally:
+        os.close(dirfd)
+    return True
+
+
+def ensure_timer() -> None:
+    changed = write_unit(SERVICE_UNIT, service_unit_text())
+    changed = write_unit(TIMER_UNIT, timer_unit_text()) or changed
+    if changed:
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            check=False,
+            capture_output=True,
+            timeout=15,
+        )
+    subprocess.run(
+        ["systemctl", "--user", "enable", "--now", TIMER_UNIT],
+        check=False,
+        capture_output=True,
+        timeout=15,
+    )
+
+
 def ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, 0o700)
@@ -452,7 +565,7 @@ def build_scan() -> dict:
     commands: list[str] = []
 
     if channel and channel != "unknown":
-        cmd = f"omarchy channel set {channel}"
+        cmd = shell_join(["omarchy", "channel", "set", channel])
         items.append({
             "kind": "channel",
             "id": "channel",
@@ -468,7 +581,7 @@ def build_scan() -> dict:
             "id": "theme",
             "label": "Theme",
             "detail": theme,
-            "command": f"omarchy theme set {theme}",
+            "command": shell_join(["omarchy", "theme", "set", theme]),
         })
 
     for spec in INSTALLS:
@@ -506,8 +619,8 @@ def build_scan() -> dict:
         description = rec.get("description") or ""
         pkg_version = rec.get("version") or ""
         cmd = (
-            f"omarchy pkg aur add {pkg}" if origin == "aur"
-            else f"omarchy pkg add {pkg}"
+            shell_join(["omarchy", "pkg", "aur", "add", pkg]) if origin == "aur"
+            else shell_join(["omarchy", "pkg", "add", pkg])
         )
         items.append({
             "kind": "package",
@@ -520,9 +633,9 @@ def build_scan() -> dict:
             "description": _clip_desc(description),
         })
     if repo_pkgs:
-        commands.append("omarchy pkg add " + " ".join(repo_pkgs))
+        commands.append(shell_join(["omarchy", "pkg", "add", *repo_pkgs]))
     if aur_pkgs:
-        commands.append("omarchy pkg aur add " + " ".join(aur_pkgs))
+        commands.append(shell_join(["omarchy", "pkg", "aur", "add", *aur_pkgs]))
 
     third_party = [p for p in plugins if not p.get("firstParty")]
     for plugin in third_party:
@@ -532,7 +645,7 @@ def build_scan() -> dict:
         url = plugin_git_url(pid)
         name = str(plugin.get("name") or pid)
         if url:
-            cmd = f"omarchy plugin add {url}"
+            cmd = shell_join(["omarchy", "plugin", "add", url])
             detail = url
         else:
             cmd = f"# plugin {pid} has no git remote; copy ~/.config/omarchy/plugins/{pid}"
@@ -548,7 +661,7 @@ def build_scan() -> dict:
         if url:
             commands.append(cmd)
             if plugin.get("enabled"):
-                commands.append(f"omarchy plugin enable {pid}")
+                commands.append(shell_join(["omarchy", "plugin", "enable", pid]))
 
     extra_count = sum(1 for it in items if it["kind"] in ("install", "package", "plugin"))
     payload = {
@@ -559,6 +672,8 @@ def build_scan() -> dict:
         "channel": channel,
         "omarchy_path": str(omarchy_path()),
         "iso_source": str(iso_dir),
+        "schedule": schedule(),
+        "schedule_display": schedule_display(),
         "theme": theme,
         "extra_count": extra_count,
         "commands": commands,
@@ -689,14 +804,19 @@ def harden_cache(payload: dict | None) -> dict | None:
 
 
 def cmd_scan() -> dict:
-    return persist(sanitize_payload(build_scan()))
+    payload = persist(sanitize_payload(build_scan()))
+    ensure_timer()
+    return payload
 
 
 def cmd_status() -> dict:
     cached = harden_cache(load_status())
+    ensure_timer()
     if cached:
         cached["ok"] = True
         cached["cached"] = True
+        cached["schedule"] = schedule()
+        cached["schedule_display"] = schedule_display()
         return cached
     payload = cmd_scan()
     payload["cached"] = False
@@ -759,6 +879,16 @@ def cmd_open() -> int:
     return 0
 
 
+def cmd_install() -> int:
+    ensure_timer()
+    cal = schedule()
+    print(f"enabled {TIMER_UNIT} ({cal}, Persistent)")
+    out = run(["systemctl", "--user", "list-timers", TIMER_UNIT, "--no-pager"])
+    if out:
+        print(out)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
     json_mode = False
@@ -773,7 +903,8 @@ def main(argv: list[str]) -> int:
             "omarchy-rebuild scan [--json]\n"
             "omarchy-rebuild copy\n"
             "omarchy-rebuild export\n"
-            "omarchy-rebuild open"
+            "omarchy-rebuild open\n"
+            "omarchy-rebuild install"
         )
         return 0
 
@@ -791,6 +922,8 @@ def main(argv: list[str]) -> int:
         return cmd_export()
     if cmd == "open":
         return cmd_open()
+    if cmd == "install":
+        return cmd_install()
     print(f"unknown command: {cmd}", file=sys.stderr)
     return 2
 

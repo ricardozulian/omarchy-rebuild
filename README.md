@@ -52,6 +52,19 @@ Click the wrench in the bar. The panel lists extras and can:
 
 Right-click the icon to scan without opening the panel.
 
+A systemd user timer runs a full scan every day at **04:00** (`Persistent=true`,
+so a missed night runs after you log in). Opening the panel or the bar's
+status poll writes and enables the units. To change the hour:
+
+```json
+{
+  "export_dir": "/mnt/backup/omarchy/rebuild",
+  "schedule": "*-*-* 04:00:00"
+}
+```
+
+Then run `omarchy-rebuild install` (or Refresh).
+
 Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 
 ```
@@ -61,20 +74,13 @@ Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 
 Export replaces a pre-existing destination name (including a planted symlink)
 rather than writing through it. Git remotes in the recipe have URL userinfo
-stripped and are read without `url.insteadOf` expansion. Opening the widget or
+stripped, are read without `url.insteadOf` expansion, and are quoted as a
+single shell argument in `rebuild.sh`. Opening the widget or
 the bar's status poll also tightens leftover world-readable files from older
 versions and redacts credentials already stored in them.
 
-Optional export destination:
-
-```json
-{
-  "export_dir": "/mnt/backup/omarchy/rebuild"
-}
-```
-
-Save that as `~/.config/omarchy-rebuild/config.json`. You can also set
-`OMARCHY_REBUILD_EXPORT_DIR`.
+That file is `~/.config/omarchy-rebuild/config.json`. `export_dir` is optional;
+you can also set `OMARCHY_REBUILD_EXPORT_DIR`.
 
 ### Command line
 
@@ -82,6 +88,7 @@ The CLI lives inside the plugin, not on `PATH`:
 
 ```bash
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild scan
+~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild install
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild copy
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild export
 ```

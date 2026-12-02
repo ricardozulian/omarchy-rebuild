@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ricardo.rebuild",
   "name": "Rebuild",
-  "version": "1.0.3",
+  "version": "1.0.5",
   "author": "Ricardo Amaral",
   "description": "Track Omarchy extras and copy a rebuild recipe",
   "homepage": "https://github.com/ricardozulian/omarchy-rebuild",

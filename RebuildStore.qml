@@ -19,6 +19,7 @@ Singleton {
   property string channel: ""
   property string theme: ""
   property string scannedAt: ""
+  property string schedule: ""
   property var items: []
   property var commands: []
   property string copiedState: ""
@@ -52,6 +53,9 @@ Singleton {
     root.channel = payload.channel ? String(payload.channel) : ""
     root.theme = payload.theme ? String(payload.theme) : ""
     root.scannedAt = payload.scanned_at ? String(payload.scanned_at) : ""
+    root.schedule = payload.schedule_display
+                    ? String(payload.schedule_display)
+                    : (payload.schedule ? String(payload.schedule) : "")
     root.items = payload.items || []
     root.commands = payload.commands || []
     root.loaded = true

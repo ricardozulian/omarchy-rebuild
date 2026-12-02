@@ -104,5 +104,62 @@ class PackageDetail(unittest.TestCase):
         self.assertEqual(rec["sushi"]["description"], "A quick previewer for Nautilus")
 
 
+class DailyTimer(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_default_is_0400(self):
+        self.assertEqual(self.m.DEFAULT_SCHEDULE, "*-*-* 04:00:00")
+        self.assertIn("OnCalendar=*-*-* 04:00:00", self.m.timer_unit_text())
+        self.assertIn("Persistent=true", self.m.timer_unit_text())
+        self.assertEqual(self.m.schedule_display(), "04:00")
+
+    def test_config_schedule(self):
+        with patch.object(self.m, "load_user_config", return_value={"schedule": "*-*-* 22:30:00"}):
+            self.assertEqual(self.m.schedule(), "*-*-* 22:30:00")
+            self.assertEqual(self.m.schedule_display(), "22:30")
+            self.assertIn("OnCalendar=*-*-* 22:30:00", self.m.timer_unit_text())
+
+    def test_rejects_newlines_in_schedule(self):
+        with patch.object(
+            self.m, "load_user_config", return_value={"schedule": "*-*-* 04:00:00\nExecStart=/bin/true"}
+        ):
+            self.assertEqual(self.m.schedule(), self.m.DEFAULT_SCHEDULE)
+
+    def test_write_unit_skips_unchanged(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.m.SYSTEMD_DIR = Path(raw)
+            first = self.m.write_unit("omarchy-rebuild.timer", self.m.timer_unit_text())
+            second = self.m.write_unit("omarchy-rebuild.timer", self.m.timer_unit_text())
+            self.assertTrue(first)
+            self.assertFalse(second)
+            text = (Path(raw) / "omarchy-rebuild.timer").read_text(encoding="utf-8")
+            self.assertIn("OnCalendar=*-*-* 04:00:00", text)
+
+    def test_ensure_timer_enables_unit(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.m.SYSTEMD_DIR = Path(raw)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                class R:
+                    returncode = 0
+                    stdout = b""
+                    stderr = b""
+                return R()
+
+            with patch.object(self.m.subprocess, "run", side_effect=fake_run):
+                self.m.ensure_timer()
+            self.assertTrue((Path(raw) / "omarchy-rebuild.timer").is_file())
+            self.assertTrue((Path(raw) / "omarchy-rebuild.service").is_file())
+            self.assertTrue(any(cmd[:3] == ["systemctl", "--user", "daemon-reload"] for cmd in calls))
+            self.assertTrue(
+                any(cmd[:4] == ["systemctl", "--user", "enable", "--now"] for cmd in calls)
+            )
+            service = (Path(raw) / "omarchy-rebuild.service").read_text(encoding="utf-8")
+            self.assertIn("scan --json", service)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

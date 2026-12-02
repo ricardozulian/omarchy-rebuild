@@ -9,6 +9,7 @@
   },
   "panel.empty": "Nothing extra beyond a stock Omarchy install",
   "panel.channel": "Channel %1",
+  "panel.schedule": "Daily scan %1",
   "action.refresh": "Refresh",
   "action.copy": "Copy rebuild script",
   "action.copied": "Copied",
