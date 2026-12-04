@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.6
+
+- Copy and Export rebuild `rebuild.sh` from validated item fields (plugin id, cleaned remote, packages) through `shell_join`. A legacy cache that still stores an unquoted command is never copied as-is; if it cannot be rebuilt, those actions rescan instead.
+
 ## 1.0.5
 
 - Generated `rebuild.sh` quotes every argument (`shlex.quote`), so a plugin git remote with `;`, `$()`, or spaces cannot run as extra shell commands.

@@ -690,6 +690,141 @@ def build_scan() -> dict:
     return payload
 
 
+def _token(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or any(c in text for c in "\n\r"):
+        return None
+    return text
+
+
+def _install_spec(item_id: object) -> dict | None:
+    if not isinstance(item_id, str):
+        return None
+    for spec in INSTALLS:
+        if spec["id"] == item_id:
+            return spec
+    return None
+
+
+def _plugin_remote_from_item(item: dict) -> str | None:
+    """Cleaned git remote from validated fields. Never read item['command']."""
+    for key in ("url", "detail"):
+        raw = item.get(key)
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        if text == "no git remote":
+            return ""
+        if "://" in text or text.startswith("git@"):
+            return sanitize_git_url(text)
+    return None
+
+
+def rebuild_recipe(payload: dict) -> dict | None:
+    """Rebuild commands from item ids/urls/packages. None means force a rescan."""
+    if not isinstance(payload, dict):
+        return None
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return None
+    new_items: list[dict] = []
+    channel_cmds: list[str] = []
+    install_cmds: list[str] = []
+    repo_pkgs: list[str] = []
+    aur_pkgs: list[str] = []
+    plugin_cmds: list[str] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            return None
+        item = dict(raw)
+        kind = item.get("kind")
+        if kind == "channel":
+            channel = _token(item.get("detail"))
+            if channel is None or channel == "unknown":
+                return None
+            cmd = shell_join(["omarchy", "channel", "set", channel])
+            item["command"] = cmd
+            channel_cmds.append(cmd)
+        elif kind == "theme":
+            theme = _token(item.get("detail"))
+            if theme is None:
+                return None
+            item["command"] = shell_join(["omarchy", "theme", "set", theme])
+        elif kind == "install":
+            spec = _install_spec(item.get("id"))
+            if spec is None:
+                return None
+            cmd = spec["command"]
+            item["command"] = cmd
+            item["detail"] = cmd
+            install_cmds.append(cmd)
+        elif kind == "package":
+            pkg = _token(item.get("id"))
+            origin = item.get("origin")
+            if pkg is None or origin not in ("repo", "aur"):
+                return None
+            if origin == "aur":
+                cmd = shell_join(["omarchy", "pkg", "aur", "add", pkg])
+                aur_pkgs.append(pkg)
+            else:
+                cmd = shell_join(["omarchy", "pkg", "add", pkg])
+                repo_pkgs.append(pkg)
+            item["command"] = cmd
+        elif kind == "plugin":
+            pid = _token(item.get("id"))
+            remote = _plugin_remote_from_item(item)
+            if pid is None or remote is None:
+                return None
+            if remote:
+                cmd = shell_join(["omarchy", "plugin", "add", remote])
+                item["command"] = cmd
+                item["detail"] = remote
+                item["url"] = remote
+                plugin_cmds.append(cmd)
+                if item.get("enabled"):
+                    plugin_cmds.append(shell_join(["omarchy", "plugin", "enable", pid]))
+            else:
+                item["command"] = (
+                    f"# plugin {pid} has no git remote; "
+                    f"copy ~/.config/omarchy/plugins/{pid}"
+                )
+                item["detail"] = "no git remote"
+        else:
+            return None
+        new_items.append(item)
+    commands: list[str] = []
+    commands.extend(channel_cmds)
+    commands.extend(install_cmds)
+    if repo_pkgs:
+        commands.append(shell_join(["omarchy", "pkg", "add", *repo_pkgs]))
+    if aur_pkgs:
+        commands.append(shell_join(["omarchy", "pkg", "aur", "add", *aur_pkgs]))
+    commands.extend(plugin_cmds)
+    out = dict(payload)
+    out.pop("script", None)
+    out["items"] = new_items
+    out["commands"] = commands
+    out["packages"] = repo_pkgs + aur_pkgs
+    out["repo_packages"] = repo_pkgs
+    out["aur_packages"] = aur_pkgs
+    return out
+
+
+def prepared_recipe() -> dict:
+    """Copy/Export never reuse stored command strings; rebuild or rescan."""
+    cached = load_status()
+    rebuilt = rebuild_recipe(sanitize_payload(cached)) if cached else None
+    if rebuilt is None:
+        return cmd_scan()
+    persist(rebuilt)
+    lock_down_existing()
+    return rebuilt
+
+
 def render_script(payload: dict) -> str:
     lines = [
         "#!/usr/bin/env bash",
@@ -729,12 +864,13 @@ def render_script(payload: dict) -> str:
 def persist(payload: dict) -> dict:
     ensure_private_dir(CONFIG_DIR)
     ensure_private_dir(STATE_DIR)
+    payload = dict(payload)
+    payload.pop("script", None)
     text = json.dumps(payload, indent=2) + "\n"
     write_private(MANIFEST_PATH, text, mode=0o600)
     write_private(STATUS_PATH, text, mode=0o600)
     script = render_script(payload)
     write_private(SCRIPT_PATH, script, mode=0o700)
-    payload = dict(payload)
     payload["script"] = script
     return payload
 
@@ -792,15 +928,29 @@ def cache_world_accessible() -> bool:
 
 
 def harden_cache(payload: dict | None) -> dict | None:
-    """Run on status (bar startup poll): lock modes and strip secrets without a scan."""
+    """Lock modes, strip secrets, and rebuild commands. None means force a scan."""
     lock_down_existing()
     if not isinstance(payload, dict):
         return payload
-    clean = sanitize_payload(payload)
-    if clean != payload or cache_world_accessible():
-        clean = persist(clean)
+    rebuilt = rebuild_recipe(sanitize_payload(payload))
+    if rebuilt is None:
+        return None
+    new_script = render_script(rebuilt)
+    old_script = ""
+    try:
+        if SCRIPT_PATH.is_file():
+            old_script = SCRIPT_PATH.read_text(encoding="utf-8")
+    except OSError:
+        old_script = ""
+    if (
+        rebuilt.get("commands") != payload.get("commands")
+        or new_script != old_script
+        or cache_world_accessible()
+        or sanitize_payload(payload) != payload
+    ):
+        persist(rebuilt)
         lock_down_existing()
-    return clean
+    return rebuilt
 
 
 def cmd_scan() -> dict:
@@ -824,9 +974,7 @@ def cmd_status() -> dict:
 
 
 def cmd_copy() -> int:
-    harden_cache(load_status())
-    if not SCRIPT_PATH.is_file():
-        cmd_scan()
+    prepared_recipe()
     text = SCRIPT_PATH.read_text(encoding="utf-8")
     try:
         subprocess.run(["wl-copy"], input=text, text=True, check=True)
@@ -846,9 +994,7 @@ def cmd_export() -> int:
             file=sys.stderr,
         )
         return 1
-    harden_cache(load_status())
-    if not SCRIPT_PATH.is_file() or not MANIFEST_PATH.is_file():
-        cmd_scan()
+    prepared_recipe()
     dest.mkdir(parents=True, exist_ok=True)
     dirfd = open_dir(dest, create=True, private=False)
     try:

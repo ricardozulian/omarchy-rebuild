@@ -189,6 +189,8 @@ class StaleCacheHarden(unittest.TestCase):
                 "items": [
                     {
                         "kind": "plugin",
+                        "id": "acme.p",
+                        "label": "acme.p",
                         "command": "omarchy plugin add https://ghp_SECRET@github.com/acme/p.git",
                         "detail": "https://ghp_SECRET@github.com/acme/p.git",
                     }
@@ -226,6 +228,147 @@ class StaleCacheHarden(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(man.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(sta.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o700)
+
+
+def _point_mod(m, raw: Path):
+    cfg = raw / "cfg"
+    st = raw / "st"
+    cfg.mkdir()
+    st.mkdir()
+    m.CONFIG_DIR = cfg
+    m.STATE_DIR = st
+    m.MANIFEST_PATH = cfg / "manifest.json"
+    m.STATUS_PATH = st / "status.json"
+    m.SCRIPT_PATH = cfg / "rebuild.sh"
+    m.USER_CONFIG_PATH = cfg / "config.json"
+    m.SYSTEMD_DIR = cfg / "systemd"
+    return cfg, st
+
+
+def _write_legacy_plugin(m, url: str, *, plugin_id: str = "acme.p", enabled: bool = True):
+    import json
+
+    dirty = {
+        "ok": True,
+        "hostname": "teal",
+        "extra_count": 1,
+        "commands": [f"omarchy plugin add {url}"],
+        "items": [
+            {
+                "kind": "plugin",
+                "id": plugin_id,
+                "label": plugin_id,
+                "detail": url,
+                "enabled": enabled,
+                "command": f"omarchy plugin add {url}",
+            }
+        ],
+    }
+    m.MANIFEST_PATH.write_text(json.dumps(dirty), encoding="utf-8")
+    m.STATUS_PATH.write_text(json.dumps(dirty), encoding="utf-8")
+    m.SCRIPT_PATH.write_text(
+        f"#!/usr/bin/env bash\nomarchy plugin add {url}\n",
+        encoding="utf-8",
+    )
+    os.chmod(m.SCRIPT_PATH, 0o700)
+
+
+class LegacyCacheRequote(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+        self.url = "https://github.com/acme/p.git;reboot"
+
+    def _quoted_plugin_line(self, text: str) -> str:
+        for line in text.splitlines():
+            if line.startswith("omarchy plugin add"):
+                argv = shlex.split(line)
+                self.assertEqual(argv, ["omarchy", "plugin", "add", self.url])
+                return line
+        self.fail(f"no plugin add line in:\n{text}")
+
+    def test_copy_quotes_legacy_remote(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            _write_legacy_plugin(self.m, self.url)
+            with patch.object(self.m, "ensure_timer"), patch.object(
+                self.m.subprocess, "run"
+            ) as run:
+                run.return_value = subprocess.CompletedProcess(
+                    args=["wl-copy"], returncode=0
+                )
+                rc = self.m.cmd_copy()
+            self.assertEqual(rc, 0)
+            script = self.m.SCRIPT_PATH.read_text(encoding="utf-8")
+            line = self._quoted_plugin_line(script)
+            self.assertNotIn(f"add {self.url}", script)
+            self.assertIn(line, script)
+            copied = run.call_args.kwargs.get("input") or ""
+            self._quoted_plugin_line(copied)
+
+    def test_export_quotes_legacy_remote(self):
+        with tempfile.TemporaryDirectory() as raw:
+            cfg, _st = _point_mod(self.m, Path(raw))
+            dest = Path(raw) / "export"
+            dest.mkdir()
+            self.m.USER_CONFIG_PATH.write_text(
+                json_dumps({"export_dir": str(dest)}),
+                encoding="utf-8",
+            )
+            _write_legacy_plugin(self.m, self.url)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 0)
+            exported = dest / "rebuild.sh"
+            self.assertTrue(exported.is_file())
+            text = exported.read_text(encoding="utf-8")
+            self._quoted_plugin_line(text)
+            self.assertNotIn(f"add {self.url}", text)
+
+    def test_copy_rescans_when_plugin_id_missing(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            dirty = {
+                "ok": True,
+                "commands": [f"omarchy plugin add {self.url}"],
+                "items": [
+                    {
+                        "kind": "plugin",
+                        "detail": self.url,
+                        "command": f"omarchy plugin add {self.url}",
+                    }
+                ],
+            }
+            self.m.STATUS_PATH.write_text(json.dumps(dirty), encoding="utf-8")
+            self.m.SCRIPT_PATH.write_text(
+                f"omarchy plugin add {self.url}\n", encoding="utf-8"
+            )
+
+            def fake_scan():
+                self.m.write_private(
+                    self.m.SCRIPT_PATH,
+                    "#!/usr/bin/env bash\necho scanned\n",
+                    0o700,
+                )
+                return {"ok": True, "cached": False}
+
+            with patch.object(self.m, "cmd_scan", side_effect=fake_scan), patch.object(
+                self.m.subprocess, "run"
+            ) as run:
+                run.return_value = subprocess.CompletedProcess(
+                    args=["wl-copy"], returncode=0
+                )
+                self.m.cmd_copy()
+            text = self.m.SCRIPT_PATH.read_text(encoding="utf-8")
+            self.assertIn("echo scanned", text)
+            self.assertNotIn(";reboot", text)
+
+
+def json_dumps(obj):
+    import json
+
+    return json.dumps(obj)
 
 
 if __name__ == "__main__":

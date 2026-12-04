@@ -75,7 +75,9 @@ Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 Export replaces a pre-existing destination name (including a planted symlink)
 rather than writing through it. Git remotes in the recipe have URL userinfo
 stripped, are read without `url.insteadOf` expansion, and are quoted as a
-single shell argument in `rebuild.sh`. Opening the widget or
+single shell argument in `rebuild.sh`. Copy and Export rebuild that script
+from plugin ids, cleaned remotes, and package names rather than reusing a
+stored command string; a cache entry that cannot be rebuilt triggers a rescan. Opening the widget or
 the bar's status poll also tightens leftover world-readable files from older
 versions and redacts credentials already stored in them.
 
