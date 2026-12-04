@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- Export advertises the path of the opened private directory (bound with a no-follow walk so it still names that inode) rather than concatenating the original `export_dir` string. README shell instructions quote those paths with `shlex.quote`.
+
 ## 1.0.8
 
 - Export writes into a new owner-only subdirectory (`omarchy-rebuild-<timestamp>-<random>/`, mode `0700`) and refuses a parent that is group- or world-writable without the sticky bit, or owned by someone else. The generated README names the full script path and tells you to `ls -ld` before running it. Recipe cache and status directories are verified owner-only `0700`.

@@ -551,6 +551,70 @@ def _export_subdir_name() -> str:
     return f"omarchy-rebuild-{ts}-{os.urandom(4).hex()}"
 
 
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
+
+
+def _walk_open(abs_path: str, *, is_dir: bool) -> int:
+    """Open abs_path by walking each component with O_NOFOLLOW."""
+    if not abs_path.startswith("/") or _has_control(abs_path):
+        raise OSError("invalid path")
+    parts = [p for p in abs_path.split("/") if p]
+    if not parts:
+        if is_dir:
+            return os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        raise OSError("invalid path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for i, part in enumerate(parts):
+            if part in (".", "..") or "/" in part or "\x00" in part or _has_control(part):
+                raise OSError("invalid path component")
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if not last or is_dir:
+                flags |= os.O_DIRECTORY
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _advertised_path(fd: int, *, is_dir: bool) -> str | None:
+    """Path for fd if a no-follow walk of it still names this inode."""
+    try:
+        path = os.path.realpath(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+    if path.endswith(" (deleted)"):
+        path = path[: -len(" (deleted)")]
+    if not path.startswith("/") or _has_control(path):
+        return None
+    try:
+        walked = _walk_open(path, is_dir=is_dir)
+    except OSError:
+        return None
+    try:
+        if not _same_inode(os.fstat(fd), os.fstat(walked)):
+            return None
+    finally:
+        os.close(walked)
+    return path
+
+
+def _path_is_fd(path: str, fd: int, *, is_dir: bool) -> bool:
+    try:
+        walked = _walk_open(path, is_dir=is_dir)
+    except OSError:
+        return False
+    try:
+        return _same_inode(os.fstat(fd), os.fstat(walked))
+    finally:
+        os.close(walked)
+
+
 def schedule() -> str:
     raw = load_user_config().get("schedule")
     text = raw.strip() if isinstance(raw, str) else ""
@@ -1332,7 +1396,17 @@ def cmd_export() -> int:
             if err:
                 print(err, file=sys.stderr)
                 return 1
-            subdir = dest / name
+            subdir_path = _advertised_path(sub_fd, is_dir=True)
+            parent_path = _advertised_path(parent_fd, is_dir=True)
+            if (
+                not subdir_path
+                or not parent_path
+                or os.path.basename(subdir_path) != name
+                or not _path_is_fd(os.path.dirname(subdir_path), parent_fd, is_dir=True)
+            ):
+                print("cannot bind export path to a trusted directory chain", file=sys.stderr)
+                return 1
+            subdir = Path(subdir_path)
             break
         else:
             print("cannot create private export directory", file=sys.stderr)
@@ -1340,17 +1414,38 @@ def cmd_export() -> int:
         try:
             write_in_dir(sub_fd, "manifest.json", MANIFEST_PATH.read_bytes(), 0o600)
             write_in_dir(sub_fd, "rebuild.sh", SCRIPT_PATH.read_bytes(), 0o700)
+            try:
+                script_fd = os.open(
+                    "rebuild.sh",
+                    os.O_RDONLY | os.O_NOFOLLOW,
+                    dir_fd=sub_fd,
+                )
+            except OSError as exc:
+                print(f"cannot open exported script: {exc}", file=sys.stderr)
+                return 1
+            try:
+                script_path = _advertised_path(script_fd, is_dir=False)
+            finally:
+                os.close(script_fd)
+            if (
+                not script_path
+                or os.path.basename(script_path) != "rebuild.sh"
+                or not _path_is_fd(os.path.dirname(script_path), sub_fd, is_dir=True)
+            ):
+                print("cannot bind export path to a trusted directory chain", file=sys.stderr)
+                return 1
             host = _token(os.uname().nodename) or "unknown"
-            script_path = subdir / "rebuild.sh"
+            q_dir = shlex.quote(str(subdir))
+            q_script = shlex.quote(script_path)
             readme = (
                 f"Omarchy rebuild extras for host {host}\n"
                 f"Recipe directory: {subdir}\n"
                 f"Script: {script_path}\n"
                 "\n"
                 "Verify ownership before running:\n"
-                f"  ls -ld {subdir} {script_path}\n"
+                f"  ls -ld {q_dir} {q_script}\n"
                 "\n"
-                "Then run that rebuild.sh on a fresh Omarchy install after the ISO.\n"
+                f"Then run {q_script} on a fresh Omarchy install after the ISO.\n"
                 "This does not restore /etc, /boot, or home.\n"
             )
             write_in_dir(sub_fd, "README.txt", readme.encode("utf-8"), 0o600)

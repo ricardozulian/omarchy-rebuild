@@ -914,9 +914,9 @@ class ExportDirPrivacy(unittest.TestCase):
             self.assertEqual(script.stat().st_uid, os.getuid())
             self.assertEqual(readme.stat().st_uid, os.getuid())
             text = readme.read_text(encoding="utf-8")
-            self.assertIn(str(sub), text)
-            self.assertIn(str(script), text)
             self.assertIn("ls -ld", text)
+            self.assertIn(shlex.quote(str(script.resolve())), text)
+            self.assertIn(shlex.quote(str(sub.resolve())), text)
 
     def test_parent_owned_by_other_uid_refused(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -996,10 +996,68 @@ class ExportDirPrivacy(unittest.TestCase):
                 rc = self.m.cmd_export()
             self.assertEqual(rc, 0)
             sub = _export_subs(dest)[0]
+            script = sub / "rebuild.sh"
             text = (sub / "README.txt").read_text(encoding="utf-8")
-            self.assertIn(str(sub / "rebuild.sh"), text)
-            self.assertIn("ls -ld", text)
+            script_line = next(ln for ln in text.splitlines() if ln.startswith("Script: "))
+            advertised = script_line.split(" ", 1)[1]
+            self.assertTrue(advertised.startswith("/"))
+            st_adv = os.lstat(advertised)
+            st_real = script.stat()
+            self.assertEqual((st_adv.st_dev, st_adv.st_ino), (st_real.st_dev, st_real.st_ino))
+            self.assertIn(f"ls -ld {shlex.quote(str(sub.resolve()))}", text)
+            self.assertIn(shlex.quote(str(script.resolve())), text)
             self.assertNotEqual(sub, dest)
+
+    def test_readme_quotes_paths_with_spaces(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            dest = Path(raw) / "export dir"
+            dest.mkdir()
+            os.chmod(dest, 0o755)
+            self.m.USER_CONFIG_PATH.write_text(
+                json.dumps({"export_dir": str(dest)}), encoding="utf-8"
+            )
+            _seed_recipe(self.m)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 0)
+            sub = _export_subs(dest)[0]
+            script = (sub / "rebuild.sh").resolve()
+            text = (sub / "README.txt").read_text(encoding="utf-8")
+            ls_line = next(ln for ln in text.splitlines() if "ls -ld" in ln)
+            self.assertIn(shlex.quote(str(script)), ls_line)
+            self.assertIn(shlex.quote(str(sub.resolve())), ls_line)
+            self.assertNotIn(f"ls -ld {sub}", ls_line.replace(shlex.quote(str(sub.resolve())), ""))
+
+    def test_symlink_parent_advertises_target_inode(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            real = Path(raw) / "real-export"
+            real.mkdir()
+            os.chmod(real, 0o755)
+            link = Path(raw) / "link-export"
+            os.symlink(real, link)
+            self.m.USER_CONFIG_PATH.write_text(
+                json.dumps({"export_dir": str(link)}), encoding="utf-8"
+            )
+            _seed_recipe(self.m)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 0)
+            subs = _export_subs(real)
+            self.assertEqual(len(subs), 1)
+            sub = subs[0]
+            script = sub / "rebuild.sh"
+            text = (sub / "README.txt").read_text(encoding="utf-8")
+            dir_line = next(ln for ln in text.splitlines() if ln.startswith("Recipe directory: "))
+            advertised_dir = dir_line.split(": ", 1)[1]
+            self.assertFalse(os.path.islink(advertised_dir))
+            st_adv = os.lstat(advertised_dir)
+            st_real = sub.stat()
+            self.assertEqual((st_adv.st_dev, st_adv.st_ino), (st_real.st_dev, st_real.st_ino))
+            ls_line = next(ln for ln in text.splitlines() if "ls -ld" in ln)
+            self.assertIn(shlex.quote(advertised_dir), ls_line)
+            self.assertIn(shlex.quote(str(script.resolve())), ls_line)
 
 
 if __name__ == "__main__":

@@ -120,7 +120,7 @@ What is validated before it is written:
 - git remotes (http(s), ssh, git, or scp-style `user@host:path` only)
 - plugin checkout paths (must stay inside the plugins directory)
 - systemd unit values (`Environment=`, `ExecStart=`, `OnCalendar=`)
-- export destination (absolute; parent owned by you or root; not group- or world-writable unless sticky; files go in a new `0700` subdirectory)
+- export destination (absolute; parent owned by you or root; not group- or world-writable unless sticky; files go in a new `0700` subdirectory whose advertised path is bound to that directory and quoted in README shell commands)
 - JSON cache/config size and structure
 
 Shell comments are always a single `# ` line with control characters stripped.
