@@ -46,7 +46,7 @@ rm -rf ~/.config/omarchy-rebuild ~/.local/state/omarchy-rebuild
 Click the wrench in the bar. The panel lists extras and can:
 
 - **Copy rebuild script** — puts `rebuild.sh` on the clipboard
-- **Export recipe** — copies the recipe to `export_dir` if you set one
+- **Export recipe** — copies the recipe into a new owner-only folder under `export_dir` if you set one
 - **Refresh** — scan again
 - **Open recipe folder** — `~/.config/omarchy-rebuild/`
 
@@ -72,8 +72,11 @@ Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 ~/.config/omarchy-rebuild/rebuild.sh
 ```
 
-Export replaces a pre-existing destination name (including a planted symlink)
-rather than writing through it. Git remotes in the recipe have URL userinfo
+Export creates a new `0700` subdirectory (`omarchy-rebuild-<timestamp>-<random>/`)
+and writes through an `O_EXCL` temp plus rename, so a planted dest symlink is
+not followed or reused. The parent `export_dir` must already exist, be owned by
+you or root, and must not be group- or world-writable unless it has the sticky
+bit (as `/tmp` does). Git remotes in the recipe have URL userinfo
 stripped, are read without `url.insteadOf` expansion, and are quoted as a
 single shell argument in `rebuild.sh`. Copy and Export rebuild that script
 from plugin ids, cleaned remotes, and package names rather than reusing a
@@ -117,7 +120,7 @@ What is validated before it is written:
 - git remotes (http(s), ssh, git, or scp-style `user@host:path` only)
 - plugin checkout paths (must stay inside the plugins directory)
 - systemd unit values (`Environment=`, `ExecStart=`, `OnCalendar=`)
-- export destination (absolute, not world-writable unless sticky)
+- export destination (absolute; parent owned by you or root; not group- or world-writable unless sticky; files go in a new `0700` subdirectory)
 - JSON cache/config size and structure
 
 Shell comments are always a single `# ` line with control characters stripped.

@@ -119,7 +119,7 @@ Singleton {
     stdout: StdioCollector {
       onStreamFinished: {
         var path = String(text).trim()
-        if (path.indexOf("/mnt/") === 0) {
+        if (path.indexOf("/") === 0) {
           root.exportState = "copied"
           root.exportError = ""
         } else {

@@ -324,7 +324,12 @@ class LegacyCacheRequote(unittest.TestCase):
             with patch.object(self.m, "ensure_timer"):
                 rc = self.m.cmd_export()
             self.assertEqual(rc, 0)
-            exported = dest / "rebuild.sh"
+            subs = [
+                p for p in dest.iterdir()
+                if p.is_dir() and p.name.startswith("omarchy-rebuild-")
+            ]
+            self.assertEqual(len(subs), 1)
+            exported = subs[0] / "rebuild.sh"
             self.assertTrue(exported.is_file())
             text = exported.read_text(encoding="utf-8")
             self._quoted_plugin_line(text)
@@ -836,6 +841,165 @@ class ExportDirValidation(unittest.TestCase):
                 rc = self.m.cmd_export()
             self.assertEqual(rc, 1)
             self.assertFalse((dest / "rebuild.sh").exists())
+
+
+def _seed_recipe(m):
+    payload = {"ok": True, "items": [], "commands": []}
+    m.STATUS_PATH.write_text(json.dumps(payload), encoding="utf-8")
+    m.MANIFEST_PATH.write_text(json.dumps(payload), encoding="utf-8")
+    m.SCRIPT_PATH.write_text("#!/usr/bin/env bash\nset -euo pipefail\n", encoding="utf-8")
+
+
+def _export_subs(dest: Path) -> list[Path]:
+    if not dest.is_dir():
+        return []
+    return [
+        p for p in dest.iterdir()
+        if p.name.startswith("omarchy-rebuild-")
+    ]
+
+
+class ExportDirPrivacy(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def _setup(self, raw: Path):
+        _point_mod(self.m, raw)
+        dest = raw / "export"
+        dest.mkdir()
+        self.m.USER_CONFIG_PATH.write_text(
+            json.dumps({"export_dir": str(dest)}), encoding="utf-8"
+        )
+        _seed_recipe(self.m)
+        return dest
+
+    def test_group_writable_parent_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o775)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+            self.assertEqual(_export_subs(dest), [])
+            self.assertFalse((dest / "rebuild.sh").exists())
+            self.assertFalse((dest / "README.txt").exists())
+
+    def test_world_writable_without_sticky_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o777)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+            self.assertEqual(_export_subs(dest), [])
+
+    def test_sticky_world_writable_writes_private_subdir(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o1777)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 0)
+            subs = _export_subs(dest)
+            self.assertEqual(len(subs), 1)
+            sub = subs[0]
+            self.assertTrue(sub.is_dir())
+            self.assertFalse(sub.is_symlink())
+            self.assertEqual(stat.S_IMODE(sub.stat().st_mode), 0o700)
+            self.assertEqual(sub.stat().st_uid, os.getuid())
+            script = sub / "rebuild.sh"
+            readme = sub / "README.txt"
+            self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(readme.stat().st_mode), 0o600)
+            self.assertEqual(script.stat().st_uid, os.getuid())
+            self.assertEqual(readme.stat().st_uid, os.getuid())
+            text = readme.read_text(encoding="utf-8")
+            self.assertIn(str(sub), text)
+            self.assertIn(str(script), text)
+            self.assertIn("ls -ld", text)
+
+    def test_parent_owned_by_other_uid_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o755)
+            real_fstat = self.m.os.fstat
+            dest_st = os.stat(dest)
+
+            def fake_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_dev == dest_st.st_dev and st.st_ino == dest_st.st_ino:
+                    seq = list(st)
+                    seq[4] = st.st_uid + 1
+                    return os.stat_result(seq)
+                return st
+
+            with patch.object(self.m.os, "fstat", side_effect=fake_fstat), patch.object(
+                self.m, "ensure_timer"
+            ):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+            self.assertEqual(_export_subs(dest), [])
+            self.assertFalse((dest / "rebuild.sh").exists())
+
+    def test_owner_modes_on_private_subdir(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o755)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 0)
+            sub = _export_subs(dest)[0]
+            self.assertEqual(stat.S_IMODE(sub.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((sub / "rebuild.sh").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((sub / "README.txt").stat().st_mode), 0o600)
+            self.assertEqual(sub.stat().st_uid, os.getuid())
+
+    def test_preexisting_symlink_not_followed_or_reused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o755)
+            name = "omarchy-rebuild-fixed"
+            victim = Path(raw) / "victim"
+            victim.mkdir()
+            (victim / "rebuild.sh").write_text("KEEP", encoding="utf-8")
+            os.symlink(victim, dest / name)
+            with patch.object(self.m, "_export_subdir_name", return_value=name), patch.object(
+                self.m, "ensure_timer"
+            ):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+            self.assertTrue((dest / name).is_symlink())
+            self.assertEqual((victim / "rebuild.sh").read_text(encoding="utf-8"), "KEEP")
+            self.assertFalse((dest / "rebuild.sh").exists())
+
+    def test_preexisting_dir_not_reused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o755)
+            name = "omarchy-rebuild-fixed"
+            existing = dest / name
+            existing.mkdir(mode=0o700)
+            (existing / "rebuild.sh").write_text("OLD", encoding="utf-8")
+            with patch.object(self.m, "_export_subdir_name", return_value=name), patch.object(
+                self.m, "ensure_timer"
+            ):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+            self.assertEqual((existing / "rebuild.sh").read_text(encoding="utf-8"), "OLD")
+            self.assertFalse((existing / "README.txt").exists())
+
+    def test_readme_references_private_subdir(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest = self._setup(Path(raw))
+            os.chmod(dest, 0o755)
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 0)
+            sub = _export_subs(dest)[0]
+            text = (sub / "README.txt").read_text(encoding="utf-8")
+            self.assertIn(str(sub / "rebuild.sh"), text)
+            self.assertIn("ls -ld", text)
+            self.assertNotEqual(sub, dest)
 
 
 if __name__ == "__main__":

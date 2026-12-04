@@ -519,6 +519,38 @@ def export_dir() -> Path | None:
     return path
 
 
+def _parent_dir_allowed(st: os.stat_result) -> str | None:
+    if not stat.S_ISDIR(st.st_mode):
+        return "export_dir is not a directory"
+    if stat.S_ISLNK(st.st_mode):
+        return "export_dir must not be a symlink"
+    if st.st_uid not in (os.getuid(), 0):
+        return "export_dir must be owned by you or root"
+    mode = stat.S_IMODE(st.st_mode)
+    writable = bool(mode & (stat.S_IWGRP | stat.S_IWOTH))
+    sticky = bool(mode & stat.S_ISVTX)
+    if writable and not sticky:
+        return "export_dir is group- or world-writable without the sticky bit"
+    return None
+
+
+def _private_dir_allowed(st: os.stat_result) -> str | None:
+    if not stat.S_ISDIR(st.st_mode):
+        return "export directory is not a directory"
+    if stat.S_ISLNK(st.st_mode):
+        return "export directory must not be a symlink"
+    if st.st_uid != os.getuid():
+        return "export directory must be owned by you"
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        return "export directory is not owner-only"
+    return None
+
+
+def _export_subdir_name() -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"omarchy-rebuild-{ts}-{os.urandom(4).hex()}"
+
+
 def schedule() -> str:
     raw = load_user_config().get("schedule")
     text = raw.strip() if isinstance(raw, str) else ""
@@ -686,17 +718,31 @@ def ensure_timer() -> None:
 
 def ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    fd = os.open(os.fspath(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+        err = _private_dir_allowed(os.fstat(fd))
+        if err:
+            raise OSError(err)
+    finally:
+        os.close(fd)
 
 
 def open_dir(path: Path, *, create: bool = False, private: bool = False) -> int:
     if create:
         path.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(os.fspath(path), flags)
     if private:
-        os.chmod(path, 0o700)
-    real = os.path.realpath(path)
-    flags = os.O_RDONLY | os.O_DIRECTORY
-    return os.open(real, flags)
+        try:
+            os.fchmod(fd, 0o700)
+            err = _private_dir_allowed(os.fstat(fd))
+            if err:
+                raise OSError(err)
+        except Exception:
+            os.close(fd)
+            raise
+    return fd
 
 
 def write_in_dir(dirfd: int, name: str, data: bytes, mode: int) -> None:
@@ -1247,31 +1293,75 @@ def cmd_export() -> int:
         return 1
     prepared_recipe()
     try:
-        dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-        dirfd = os.open(os.path.realpath(dest), os.O_RDONLY | os.O_DIRECTORY)
+        parent_fd = os.open(os.fspath(dest), os.O_RDONLY | os.O_DIRECTORY)
     except OSError as exc:
         print(f"cannot open export_dir: {exc}", file=sys.stderr)
         return 1
+    sub_fd = -1
+    subdir: Path | None = None
     try:
-        mode = stat.S_IMODE(os.fstat(dirfd).st_mode)
-        if (mode & stat.S_IWOTH) and not (mode & stat.S_ISVTX):
-            print(
-                "export_dir is world-writable without the sticky bit",
-                file=sys.stderr,
-            )
+        err = _parent_dir_allowed(os.fstat(parent_fd))
+        if err:
+            print(err, file=sys.stderr)
             return 1
-        write_in_dir(dirfd, "manifest.json", MANIFEST_PATH.read_bytes(), 0o600)
-        write_in_dir(dirfd, "rebuild.sh", SCRIPT_PATH.read_bytes(), 0o700)
-        host = _token(os.uname().nodename) or "unknown"
-        readme = (
-            f"Omarchy rebuild extras for host {host}\n"
-            "Run rebuild.sh on a fresh Omarchy install after the ISO.\n"
-            "This does not restore /etc, /boot, or home.\n"
-        )
-        write_in_dir(dirfd, "README.txt", readme.encode("utf-8"), 0o600)
+        for _ in range(8):
+            name = _export_subdir_name()
+            if not name or "/" in name or name in (".", "..") or _has_control(name):
+                continue
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                print(f"cannot create export subdirectory: {exc}", file=sys.stderr)
+                return 1
+            try:
+                sub_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                print(f"cannot open export subdirectory: {exc}", file=sys.stderr)
+                return 1
+            try:
+                os.fchmod(sub_fd, 0o700)
+            except OSError:
+                pass
+            err = _private_dir_allowed(os.fstat(sub_fd))
+            if err:
+                print(err, file=sys.stderr)
+                return 1
+            subdir = dest / name
+            break
+        else:
+            print("cannot create private export directory", file=sys.stderr)
+            return 1
+        try:
+            write_in_dir(sub_fd, "manifest.json", MANIFEST_PATH.read_bytes(), 0o600)
+            write_in_dir(sub_fd, "rebuild.sh", SCRIPT_PATH.read_bytes(), 0o700)
+            host = _token(os.uname().nodename) or "unknown"
+            script_path = subdir / "rebuild.sh"
+            readme = (
+                f"Omarchy rebuild extras for host {host}\n"
+                f"Recipe directory: {subdir}\n"
+                f"Script: {script_path}\n"
+                "\n"
+                "Verify ownership before running:\n"
+                f"  ls -ld {subdir} {script_path}\n"
+                "\n"
+                "Then run that rebuild.sh on a fresh Omarchy install after the ISO.\n"
+                "This does not restore /etc, /boot, or home.\n"
+            )
+            write_in_dir(sub_fd, "README.txt", readme.encode("utf-8"), 0o600)
+        except OSError as exc:
+            print(f"cannot write export files: {exc}", file=sys.stderr)
+            return 1
     finally:
-        os.close(dirfd)
-    print(str(dest))
+        if sub_fd >= 0:
+            os.close(sub_fd)
+        os.close(parent_fd)
+    print(str(subdir))
     return 0
 
 
