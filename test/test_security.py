@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -11,6 +13,7 @@ import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -231,10 +234,13 @@ class StaleCacheHarden(unittest.TestCase):
 
 
 def _point_mod(m, raw: Path):
+    home = raw / "home"
+    home.mkdir(parents=True, exist_ok=True)
     cfg = raw / "cfg"
     st = raw / "st"
-    cfg.mkdir()
-    st.mkdir()
+    cfg.mkdir(parents=True, exist_ok=True)
+    st.mkdir(parents=True, exist_ok=True)
+    m.HOME = home
     m.CONFIG_DIR = cfg
     m.STATE_DIR = st
     m.MANIFEST_PATH = cfg / "manifest.json"
@@ -324,9 +330,7 @@ class LegacyCacheRequote(unittest.TestCase):
             self._quoted_plugin_line(text)
             self.assertNotIn(f"add {self.url}", text)
 
-    def test_copy_rescans_when_plugin_id_missing(self):
-        import json
-
+    def test_copy_skips_when_plugin_id_missing(self):
         with tempfile.TemporaryDirectory() as raw:
             _point_mod(self.m, Path(raw))
             dirty = {
@@ -345,30 +349,493 @@ class LegacyCacheRequote(unittest.TestCase):
                 f"omarchy plugin add {self.url}\n", encoding="utf-8"
             )
 
-            def fake_scan():
-                self.m.write_private(
-                    self.m.SCRIPT_PATH,
-                    "#!/usr/bin/env bash\necho scanned\n",
-                    0o700,
-                )
-                return {"ok": True, "cached": False}
-
-            with patch.object(self.m, "cmd_scan", side_effect=fake_scan), patch.object(
+            with patch.object(
+                self.m, "cmd_scan", side_effect=AssertionError("should not rescan")
+            ), patch.object(self.m, "ensure_timer"), patch.object(
                 self.m.subprocess, "run"
             ) as run:
                 run.return_value = subprocess.CompletedProcess(
                     args=["wl-copy"], returncode=0
                 )
-                self.m.cmd_copy()
+                rc = self.m.cmd_copy()
+            self.assertEqual(rc, 0)
             text = self.m.SCRIPT_PATH.read_text(encoding="utf-8")
-            self.assertIn("echo scanned", text)
             self.assertNotIn(";reboot", text)
+            self.assertNotIn("omarchy plugin add", text)
+            self.assertIn("skipped invalid plugin", text)
 
 
 def json_dumps(obj):
-    import json
-
     return json.dumps(obj)
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u0085\u2028\u2029]")
+
+HOSTILE = [
+    "\nrm -rf ~",
+    "\r\ntouch MARKER",
+    "\x1b[201~",
+    "\u2028",
+    "\x85",
+]
+
+
+def _install_stub_omarchy(tmp: Path) -> Path:
+    bindir = tmp / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    stub = bindir / "omarchy"
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(stub, 0o755)
+    return bindir
+
+
+def _script_commands(script: str) -> list[str]:
+    out: list[str] = []
+    for line in script.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s == "set -euo pipefail" or s.startswith("echo "):
+            continue
+        out.append(s)
+    return out
+
+
+def _assert_safe_script(test: unittest.TestCase, script: str, tmp: Path) -> None:
+    for line in script.splitlines():
+        test.assertEqual(line.count("\n"), 0)
+        if line.startswith("#"):
+            test.assertTrue(line.startswith("#"))
+    for line in _script_commands(script):
+        test.assertTrue(line.startswith("omarchy "), line)
+        test.assertNotIn("\n", line)
+        test.assertNotIn("\r", line)
+    tmp.mkdir(parents=True, exist_ok=True)
+    script_path = tmp / "rebuild.sh"
+    script_path.write_text(script, encoding="utf-8")
+    os.chmod(script_path, 0o700)
+    proc = subprocess.run(
+        ["bash", "-n", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    test.assertEqual(proc.returncode, 0, proc.stderr)
+    stub = _install_stub_omarchy(tmp)
+    env = os.environ.copy()
+    env["HOME"] = str(tmp / "home")
+    (tmp / "home").mkdir(exist_ok=True)
+    env["PATH"] = f"{stub}:/usr/bin:/bin"
+    env.pop("OMARCHY_PATH", None)
+    marker = tmp / "MARKER"
+    if marker.exists():
+        marker.unlink()
+    ran = subprocess.run(
+        ["bash", str(script_path)],
+        cwd=str(tmp),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    test.assertEqual(ran.returncode, 0, ran.stderr)
+    test.assertFalse(marker.exists(), "stub omarchy run created MARKER")
+    test.assertFalse((tmp / "home" / "MARKER").exists())
+
+
+class CommentInjection(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def _scan_script(self, tmp: Path, **fields) -> str:
+        _point_mod(self.m, tmp)
+        plugins = fields.get("plugins") or [
+            {"id": fields.get("plugin_id", "acme.ok"), "name": "acme", "enabled": False}
+        ]
+        with patch.object(self.m, "explicit_packages", return_value=[]), patch.object(
+            self.m, "foreign_packages", return_value=set()
+        ), patch.object(self.m, "installed_set", return_value=set()), patch.object(
+            self.m, "iso_packages", return_value=set()
+        ), patch.object(
+            self.m, "iso_install_dir", return_value=Path("/usr/share/omarchy/install")
+        ), patch.object(self.m, "plugin_list", return_value=plugins), patch.object(
+            self.m, "plugin_git_url", return_value=""
+        ), patch.object(
+            self.m, "current_channel", return_value=fields.get("channel", "stable")
+        ), patch.object(
+            self.m, "current_version", return_value=fields.get("version", "1.0")
+        ), patch.object(
+            self.m, "current_theme", return_value=fields.get("theme", "tokyo")
+        ), patch.object(
+            self.m,
+            "omarchy_path",
+            return_value=Path(fields.get("omarchy_path", "/usr/share/omarchy")),
+        ), patch.object(
+            self.m.os,
+            "uname",
+            return_value=SimpleNamespace(nodename=fields.get("hostname", "teal")),
+        ), patch.object(self.m, "schedule", return_value=self.m.DEFAULT_SCHEDULE):
+            payload = self.m.build_scan()
+            if "scanned_at" in fields:
+                payload["scanned_at"] = fields["scanned_at"]
+            return self.m.render_script(payload)
+
+    def _cache_script(self, tmp: Path, **fields) -> str:
+        _point_mod(self.m, tmp)
+        payload = {
+            "ok": True,
+            "hostname": fields.get("hostname", "teal"),
+            "scanned_at": fields.get("scanned_at", "now"),
+            "omarchy_version": fields.get("version", "1.0"),
+            "channel": fields.get("channel", "stable"),
+            "omarchy_path": fields.get("omarchy_path", "/tmp/linked"),
+            "theme": fields.get("theme", "tokyo"),
+            "items": [
+                {
+                    "kind": "plugin",
+                    "id": fields.get("plugin_id", "acme.ok"),
+                    "detail": "no git remote",
+                    "enabled": False,
+                }
+            ],
+            "commands": [],
+        }
+        with patch.object(
+            self.m, "current_channel", return_value=fields.get("channel", "stable")
+        ), patch.object(
+            self.m, "current_version", return_value=fields.get("version", "1.0")
+        ), patch.object(
+            self.m, "current_theme", return_value=fields.get("theme", "tokyo")
+        ), patch.object(
+            self.m,
+            "omarchy_path",
+            return_value=Path(fields.get("omarchy_path", "/tmp/linked")),
+        ), patch.object(
+            self.m.os,
+            "uname",
+            return_value=SimpleNamespace(nodename=fields.get("hostname", "teal")),
+        ):
+            rebuilt = self.m.rebuild_recipe(payload)
+            self.assertIsNotNone(rebuilt)
+            return self.m.render_script(rebuilt)
+
+    def test_hostile_metadata_fresh_and_cache(self):
+        keys = ("hostname", "scanned_at", "version", "channel", "omarchy_path", "theme", "plugin_id")
+        for needle in HOSTILE:
+            for key in keys:
+                with self.subTest(key=key, needle=repr(needle)), tempfile.TemporaryDirectory() as raw:
+                    tmp = Path(raw)
+                    value = f"ok{needle}x"
+                    fields = {key: value}
+                    if key == "omarchy_path":
+                        fields[key] = f"/tmp/omarchy{needle}checkout"
+                    fresh = self._scan_script(tmp / "fresh", **fields)
+                    cached = self._cache_script(tmp / "cache", **fields)
+                    for script in (fresh, cached):
+                        for line in script.splitlines():
+                            if line.startswith("#"):
+                                self.assertEqual(line, "#" if line == "#" else line)
+                                self.assertFalse(_CONTROL.search(line[1:]))
+                        _assert_safe_script(self, script, tmp / "run")
+                        for cmd in _script_commands(script):
+                            self.assertTrue(cmd.startswith("omarchy "))
+
+
+class ArgumentInjection(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def _both_paths(self, tmp: Path, *, packages=None, theme="", channel="", plugin_id=""):
+        _point_mod(self.m, tmp)
+        plugins = []
+        if plugin_id:
+            plugins = [{"id": plugin_id, "name": plugin_id, "enabled": True}]
+        with patch.object(
+            self.m, "explicit_packages", return_value=packages or []
+        ), patch.object(self.m, "foreign_packages", return_value=set()), patch.object(
+            self.m, "installed_set", return_value=set(packages or [])
+        ), patch.object(self.m, "iso_packages", return_value=set()), patch.object(
+            self.m, "iso_install_dir", return_value=Path("/usr/share/omarchy/install")
+        ), patch.object(self.m, "plugin_list", return_value=plugins), patch.object(
+            self.m, "plugin_git_url", return_value="https://github.com/acme/p.git"
+        ), patch.object(self.m, "current_channel", return_value=channel or "unknown"), patch.object(
+            self.m, "current_version", return_value="1"
+        ), patch.object(self.m, "current_theme", return_value=theme), patch.object(
+            self.m, "omarchy_path", return_value=Path("/usr/share/omarchy")
+        ), patch.object(self.m, "schedule", return_value=self.m.DEFAULT_SCHEDULE), patch.object(
+            self.m.os, "uname", return_value=SimpleNamespace(nodename="teal")
+        ):
+            fresh = self.m.render_script(self.m.build_scan())
+        items = []
+        if channel:
+            items.append({"kind": "channel", "detail": channel})
+        if theme:
+            items.append({"kind": "theme", "detail": theme})
+        if packages:
+            items.append({"kind": "package", "id": packages[0], "origin": "repo"})
+        if plugin_id:
+            items.append(
+                {
+                    "kind": "plugin",
+                    "id": plugin_id,
+                    "detail": "https://github.com/acme/p.git",
+                    "enabled": True,
+                }
+            )
+        rebuilt = self.m.rebuild_recipe({"items": items, "commands": ["should-ignore"]})
+        cached = self.m.render_script(rebuilt)
+        return fresh, cached
+
+    def test_leading_dash_and_traversal_produce_no_command(self):
+        cases = [
+            {"packages": ["-Syu"]},
+            {"theme": "--help"},
+            {"plugin_id": "-f"},
+            {"plugin_id": "../x"},
+            {"channel": "-x"},
+        ]
+        for fields in cases:
+            with self.subTest(**fields), tempfile.TemporaryDirectory() as raw:
+                fresh, cached = self._both_paths(Path(raw), **fields)
+                for script in (fresh, cached):
+                    cmds = _script_commands(script)
+                    self.assertEqual(cmds, [], script)
+                    self.assertNotIn("-Syu", "\n".join(cmds))
+                    self.assertNotIn("--help", "\n".join(cmds))
+
+
+class RemoteAllowlist(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_rejects_helpers_and_file_and_bad_port(self):
+        s = self.m.sanitize_git_url
+        self.assertEqual(s("--upload-pack=x"), "")
+        self.assertEqual(s("-oProxyCommand=x"), "")
+        self.assertEqual(s("ext::sh -c id"), "")
+        self.assertEqual(s("file:///etc/passwd"), "")
+        try:
+            got = s("https://h:abc/x")
+        except Exception as exc:  # pragma: no cover
+            self.fail(f"sanitize_git_url raised {exc}")
+        self.assertEqual(got, "")
+
+    def test_strips_query_and_fragment(self):
+        self.assertEqual(
+            self.m.sanitize_git_url("https://h/r.git?token=S#f"),
+            "https://h/r.git",
+        )
+
+    def test_valid_remotes_round_trip(self):
+        s = self.m.sanitize_git_url
+        self.assertEqual(s("https://github.com/acme/p.git"), "https://github.com/acme/p.git")
+        self.assertEqual(
+            s("ssh://git@github.com/acme/p.git"),
+            "ssh://git@github.com/acme/p.git",
+        )
+        self.assertEqual(s("git@github.com:acme/p.git"), "git@github.com:acme/p.git")
+
+
+class PluginIdTraversal(unittest.TestCase):
+    def test_id_never_reads_outside_plugins_dir(self):
+        m = load_mod()
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw) / "home"
+            plugins = home / ".config" / "omarchy" / "plugins"
+            plugins.mkdir(parents=True)
+            victim = Path(raw) / "victim"
+            victim.mkdir()
+            (victim / ".git").mkdir()
+            subprocess.run(["git", "init"], cwd=victim, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/acme/victim.git"],
+                cwd=victim,
+                check=True,
+                capture_output=True,
+            )
+            m.HOME = home
+            self.assertEqual(m.plugin_git_url("../../victim"), "")
+            self.assertEqual(m.plugin_git_url(".."), "")
+            self.assertEqual(m.plugin_git_url("foo/bar"), "")
+            link = plugins / "evil"
+            link.symlink_to(victim)
+            self.assertEqual(m.plugin_git_url("evil"), "")
+
+
+class UnitInjection(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_omarchy_path_newline_omitted(self):
+        evil = Path("/tmp/omarchy\nExecStartPre=/usr/bin/true")
+        with patch.object(self.m, "omarchy_path", return_value=evil):
+            text = self.m.service_unit_text()
+        self.assertNotIn("ExecStartPre", text)
+        self.assertNotIn("OMARCHY_PATH=", text)
+        self.assertIn("NoNewPrivileges=yes", text)
+        self.assertIn("PrivateTmp=yes", text)
+        self.assertIn("LockPersonality=yes", text)
+        self.assertIn("RestrictSUIDSGID=yes", text)
+
+    def test_omarchy_path_spaces_quotes_percent(self):
+        p = Path('/tmp/oma "x"%y')
+        with patch.object(self.m, "omarchy_path", return_value=p), patch.object(
+            self.m, "PACKAGED_OMARCHY", Path("/usr/share/omarchy")
+        ):
+            text = self.m.service_unit_text()
+        self.assertIn('Environment="OMARCHY_PATH=', text)
+        self.assertIn('\\"', text)
+        self.assertIn("%%y", text)
+        self.assertNotIn("\nExecStartPre", text)
+        self.assertIn("/usr/local/bin:/usr/bin:/bin", text)
+
+    def test_plugin_cli_space(self):
+        self.m.PLUGIN_CLI = Path("/tmp/my plugin/omarchy-rebuild")
+        text = self.m.service_unit_text()
+        exec_lines = [ln for ln in text.splitlines() if ln.startswith("ExecStart=")]
+        self.assertEqual(
+            exec_lines,
+            ['ExecStart="/tmp/my plugin/omarchy-rebuild" scan --json'],
+        )
+
+    def test_schedule_backslash_and_percent(self):
+        with patch.object(self.m, "load_user_config", return_value={"schedule": "daily\\"}):
+            self.assertEqual(self.m.schedule(), self.m.DEFAULT_SCHEDULE)
+            text = self.m.timer_unit_text()
+            self.assertIn(f"OnCalendar={self.m.DEFAULT_SCHEDULE}", text)
+            self.assertNotIn("daily\\", text)
+        with patch.object(self.m, "load_user_config", return_value={"schedule": "%h"}):
+            self.assertEqual(self.m.schedule(), self.m.DEFAULT_SCHEDULE)
+            text = self.m.timer_unit_text()
+            self.assertNotIn("%h", text)
+            self.assertIn(f"OnCalendar={self.m.DEFAULT_SCHEDULE}", text)
+
+
+class CacheValidation(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_non_string_types_are_skipped(self):
+        rebuilt = self.m.rebuild_recipe(
+            {
+                "items": [
+                    {"kind": "package", "id": 1, "origin": "repo"},
+                    {"kind": "theme", "detail": ["x"]},
+                    {"kind": "channel", "detail": {"x": 1}},
+                    "not-a-dict",
+                ]
+            }
+        )
+        self.assertIsNotNone(rebuilt)
+        cmds = rebuilt["commands"]
+        self.assertTrue(all(isinstance(c, str) and c.startswith("#") for c in cmds))
+        self.assertFalse(any(c.startswith("omarchy ") for c in cmds))
+
+    def test_deeply_nested_json_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            blob = "{}"
+            for _ in range(4000):
+                blob = '{"a":' + blob + "}"
+            self.m.STATUS_PATH.write_text(blob, encoding="utf-8")
+            try:
+                got = self.m.load_status()
+            except RecursionError:
+                self.fail("load_status raised RecursionError")
+            self.assertTrue(got is None or isinstance(got, dict))
+
+    def test_oversized_file_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            self.m.STATUS_PATH.write_bytes(b"{" + b"a" * (5 * 1024 * 1024) + b"}")
+            self.assertIsNone(self.m.load_status())
+            self.m.USER_CONFIG_PATH.write_bytes(b"{" + b"a" * (5 * 1024 * 1024) + b"}")
+            self.assertEqual(self.m.load_user_config(), {})
+
+
+class StatusPoll(unittest.TestCase):
+    def test_second_status_makes_no_enable_call(self):
+        m = load_mod()
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(m, Path(raw))
+            payload = {"ok": True, "items": [], "commands": []}
+            m.STATUS_PATH.write_text(json.dumps(payload), encoding="utf-8")
+            m.MANIFEST_PATH.write_text(json.dumps(payload), encoding="utf-8")
+            m.SCRIPT_PATH.write_text("#!/usr/bin/env bash\nset -euo pipefail\n", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                class R:
+                    returncode = 0
+                    stdout = b"enabled\n"
+                    stderr = b""
+
+                return R()
+
+            with patch.object(m.subprocess, "run", side_effect=fake_run), patch.object(
+                m, "current_channel", return_value="stable"
+            ), patch.object(m, "current_version", return_value="1"), patch.object(
+                m, "current_theme", return_value="tokyo"
+            ), patch.object(m, "omarchy_path", return_value=Path("/usr/share/omarchy")):
+                m.cmd_status()
+                enables_first = [
+                    c for c in calls if c[:4] == ["systemctl", "--user", "enable", "--now"]
+                ]
+                n = len(calls)
+                m.cmd_status()
+                enables_second = [
+                    c
+                    for c in calls[n:]
+                    if c[:4] == ["systemctl", "--user", "enable", "--now"]
+                ]
+            self.assertTrue(enables_first)
+            self.assertEqual(enables_second, [])
+
+
+class ExportDirValidation(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_relative_path_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            self.m.USER_CONFIG_PATH.write_text(
+                json.dumps({"export_dir": "relative/out"}), encoding="utf-8"
+            )
+            payload = {"ok": True, "items": [], "commands": []}
+            self.m.STATUS_PATH.write_text(json.dumps(payload), encoding="utf-8")
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+
+    def test_control_chars_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            self.m.USER_CONFIG_PATH.write_text(
+                json.dumps({"export_dir": "/tmp/ex\nport"}), encoding="utf-8"
+            )
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+
+    def test_world_writable_without_sticky_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            dest = Path(raw) / "export"
+            dest.mkdir()
+            os.chmod(dest, 0o777)
+            self.m.USER_CONFIG_PATH.write_text(
+                json.dumps({"export_dir": str(dest)}), encoding="utf-8"
+            )
+            payload = {"ok": True, "items": [], "commands": []}
+            self.m.STATUS_PATH.write_text(json.dumps(payload), encoding="utf-8")
+            self.m.MANIFEST_PATH.write_text(json.dumps(payload), encoding="utf-8")
+            self.m.SCRIPT_PATH.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            with patch.object(self.m, "ensure_timer"):
+                rc = self.m.cmd_export()
+            self.assertEqual(rc, 1)
+            self.assertFalse((dest / "rebuild.sh").exists())
 
 
 if __name__ == "__main__":

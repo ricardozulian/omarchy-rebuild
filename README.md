@@ -77,7 +77,8 @@ rather than writing through it. Git remotes in the recipe have URL userinfo
 stripped, are read without `url.insteadOf` expansion, and are quoted as a
 single shell argument in `rebuild.sh`. Copy and Export rebuild that script
 from plugin ids, cleaned remotes, and package names rather than reusing a
-stored command string; a cache entry that cannot be rebuilt triggers a rescan. Opening the widget or
+stored command string. Invalid cache entries are skipped (with a comment) rather
+than copied onto the command line. Opening the widget or
 the bar's status poll also tightens leftover world-readable files from older
 versions and redacts credentials already stored in them.
 
@@ -94,6 +95,33 @@ The CLI lives inside the plugin, not on `PATH`:
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild copy
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild export
 ```
+
+## Security notes
+
+This plugin never calls `sudo`. The string `"sudo"` in `CORE_SKIP` is a package
+name to leave off the extras list (the ISO already installs it).
+
+It runs:
+
+- `pacman` and `expac` to list installed packages
+- `git config --get remote.origin.url` for third-party plugin remotes
+- `omarchy` (`channel`, `version`, `theme`, `plugin list`)
+- `systemctl --user` for the daily scan timer
+- `systemd-analyze calendar` to check a custom timer schedule
+- `wl-copy` to copy the recipe
+- `xdg-open` to open the recipe folder
+
+What is validated before it is written:
+
+- package names, plugin ids (no `/` or `..`), theme and channel names
+- git remotes (http(s), ssh, git, or scp-style `user@host:path` only)
+- plugin checkout paths (must stay inside the plugins directory)
+- systemd unit values (`Environment=`, `ExecStart=`, `OnCalendar=`)
+- export destination (absolute, not world-writable unless sticky)
+- JSON cache/config size and structure
+
+Shell comments are always a single `# ` line with control characters stripped.
+Invalid items are skipped instead of interpolated into `rebuild.sh`.
 
 ## License
 

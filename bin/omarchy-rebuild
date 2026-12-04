@@ -126,26 +126,93 @@ INSTALLS = [
 ]
 
 
+PACKAGED_OMARCHY = Path("/usr/share/omarchy")
+DESC_MAX = 140
+COMMENT_MAX = 200
+MAX_JSON_BYTES = 5 * 1024 * 1024
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u0085\u2028\u2029]")
+_PKG_RE = re.compile(r"^[A-Za-z0-9@._+][A-Za-z0-9@._+-]*$")
+_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SCP_RE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*:[^/\s][^\s]*$"
+)
+
+
 def run(cmd: list[str], timeout: int = 20) -> str:
     try:
         proc = subprocess.run(
-            cmd, check=False, capture_output=True, text=True, timeout=timeout
+            cmd,
+            check=False,
+            capture_output=True,
+            timeout=timeout,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return ""
-    return proc.stdout.strip()
+    out = proc.stdout or b""
+    return out.decode("utf-8", errors="replace").strip()
 
 
-PACKAGED_OMARCHY = Path("/usr/share/omarchy")
-DESC_MAX = 140
+def _has_control(text: str) -> bool:
+    return bool(_CONTROL_RE.search(text))
+
+
+def _strip_controls(text: str) -> str:
+    return _CONTROL_RE.sub("", text)
+
+
+def shell_comment(label: str, value: object = "") -> str:
+    """Always one '# ' line. Control chars stripped, length capped."""
+    lab = _strip_controls(str(label or ""))
+    raw = "" if value is None else _strip_controls(str(value))
+    text = " ".join((f"{lab} {raw}" if lab and raw else (lab or raw)).split())
+    if len(text) > COMMENT_MAX:
+        text = text[: COMMENT_MAX - 3].rstrip() + "..."
+    return f"# {text}" if text else "#"
+
+
+def _token(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _has_control(text):
+        return None
+    return text
+
+
+def valid_package(name: str) -> bool:
+    return bool(_PKG_RE.fullmatch(name))
+
+
+def valid_plugin_id(pid: str) -> bool:
+    if not _PLUGIN_ID_RE.fullmatch(pid):
+        return False
+    if "/" in pid or ".." in pid:
+        return False
+    return True
+
+
+def valid_theme_or_channel(text: str) -> bool:
+    if not text or text.startswith("-") or len(text) > 128:
+        return False
+    if _has_control(text):
+        return False
+    return True
+
+
+def plugins_dir() -> Path:
+    return HOME / ".config" / "omarchy" / "plugins"
 
 
 def omarchy_path() -> Path:
     env = os.environ.get("OMARCHY_PATH", "").strip()
-    if env:
+    if env and not _has_control(env):
         p = Path(env)
-        if p.is_dir():
-            return p
+        try:
+            if p.is_dir():
+                return p
+        except OSError:
+            pass
     which = shutil.which("omarchy")
     if which:
         root = Path(which).resolve().parent.parent
@@ -302,9 +369,11 @@ def plugin_list() -> list[dict]:
         return []
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return []
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
 
 
 def shell_join(argv: list[str]) -> str:
@@ -313,26 +382,60 @@ def shell_join(argv: list[str]) -> str:
 
 
 def sanitize_git_url(url: str) -> str:
-    """Drop userinfo/tokens. Do not expand url.insteadOf rewrites."""
-    url = (url or "").strip()
-    if not url:
+    """Allowlisted remotes only. Drop userinfo; never raise."""
+    try:
+        text = (url or "").strip()
+    except Exception:
         return ""
-    if "://" not in url:
+    if not text:
+        return ""
+    try:
+        return _sanitize_git_url_inner(text)
+    except ValueError:
+        return ""
+
+
+def _sanitize_git_url_inner(url: str) -> str:
+    if _has_control(url) or url.startswith("-") or any(c.isspace() for c in url):
+        return ""
+    if "::" in url:
+        return ""
+    if url.lower().startswith("file:"):
+        return ""
+    if "://" in url:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return ""
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("https", "http", "ssh", "git"):
+            return ""
+        host = parts.hostname or ""
+        if not host:
+            return ""
+        try:
+            port = parts.port
+        except ValueError:
+            return ""
+        if ":" in host and port is None:
+            host = f"[{host}]"
+        elif port:
+            host = f"{host}:{port}"
+        if scheme in ("http", "https", "git") or parts.password:
+            netloc = host
+        elif parts.username:
+            netloc = f"{parts.username}@{host}"
+        else:
+            netloc = host
+        query = ""
+        fragment = ""
+        if scheme not in ("http", "https", "git"):
+            query = parts.query
+            fragment = parts.fragment
+        return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+    if _SCP_RE.fullmatch(url):
         return url
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    if host and ":" in host and parts.port is None:
-        host = f"[{host}]"
-    elif parts.port:
-        host = f"{host}:{parts.port}"
-    scheme = parts.scheme.lower()
-    if scheme in ("http", "https", "git") or parts.password:
-        netloc = host
-    elif parts.username:
-        netloc = f"{parts.username}@{host}"
-    else:
-        netloc = host
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return ""
 
 
 _URL_RE = re.compile(r"(https?://[^\s\"']+|ssh://[^\s\"']+|git://[^\s\"']+)")
@@ -341,7 +444,10 @@ _URL_RE = re.compile(r"(https?://[^\s\"']+|ssh://[^\s\"']+|git://[^\s\"']+)")
 def sanitize_text(text: str) -> str:
     if not text:
         return text
-    return _URL_RE.sub(lambda m: sanitize_git_url(m.group(0)), text)
+    try:
+        return _URL_RE.sub(lambda m: sanitize_git_url(m.group(0)), text)
+    except (ValueError, RecursionError):
+        return ""
 
 
 def sanitize_payload(payload: dict) -> dict:
@@ -364,36 +470,75 @@ def sanitize_payload(payload: dict) -> dict:
 
 
 def plugin_git_url(plugin_id: str) -> str:
-    path = HOME / ".config" / "omarchy" / "plugins" / plugin_id
-    if not (path / ".git").exists():
+    if not valid_plugin_id(plugin_id):
+        return ""
+    try:
+        base = plugins_dir().resolve()
+        path = base / plugin_id
+        resolved = path.resolve()
+        if resolved.parent != base:
+            return ""
+        if not (resolved / ".git").exists():
+            return ""
+    except OSError:
         return ""
     # config --get is the stored remote, without url.insteadOf expansion
     # (git remote get-url applies rewrites and can embed tokens).
-    raw = run(["git", "-C", str(path), "config", "--get", "remote.origin.url"])
+    raw = run(["git", "-C", str(resolved), "config", "--get", "remote.origin.url"])
     return sanitize_git_url(raw)
+
+
+def _load_json_object(path: Path) -> dict | None:
+    try:
+        if path.stat().st_size > MAX_JSON_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, RecursionError, MemoryError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def load_user_config() -> dict:
     if not USER_CONFIG_PATH.is_file():
         return {}
-    try:
-        data = json.loads(USER_CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _load_json_object(USER_CONFIG_PATH) or {}
 
 
 def export_dir() -> Path | None:
     raw = load_user_config().get("export_dir") or os.environ.get("OMARCHY_REBUILD_EXPORT_DIR")
     if not raw:
         return None
-    return Path(os.path.expanduser(str(raw)))
+    text = str(raw)
+    if _has_control(text):
+        print("export_dir must not contain control characters", file=sys.stderr)
+        raise SystemExit(1)
+    path = Path(os.path.expanduser(text))
+    if _has_control(str(path)) or not path.is_absolute():
+        print("export_dir must be an absolute path", file=sys.stderr)
+        raise SystemExit(1)
+    return path
 
 
 def schedule() -> str:
     raw = load_user_config().get("schedule")
     text = raw.strip() if isinstance(raw, str) else ""
-    if not text or any(c in text for c in "\n\r"):
+    if (
+        not text
+        or _has_control(text)
+        or "\\" in text
+        or len(text) > 64
+    ):
+        return DEFAULT_SCHEDULE
+    try:
+        proc = subprocess.run(
+            ["systemd-analyze", "calendar", text],
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return DEFAULT_SCHEDULE
+    if proc.returncode != 0:
         return DEFAULT_SCHEDULE
     return text
 
@@ -406,11 +551,33 @@ def schedule_display(cal: str | None = None) -> str:
     return cal
 
 
+def systemd_escape(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+    )
+
+
+def _systemd_env(key: str, value: str) -> str | None:
+    if not key or _has_control(key) or _has_control(value):
+        return None
+    return f'Environment="{key}={systemd_escape(value)}"'
+
+
 def _service_path() -> str:
-    parts = [str(HOME / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
-    bindir = omarchy_path() / "bin"
-    if bindir.is_dir():
-        parts.insert(0, str(bindir))
+    parts = ["/usr/local/bin", "/usr/bin", "/bin"]
+    try:
+        bindir = omarchy_path() / "bin"
+        b = str(bindir)
+        if bindir.is_dir() and not _has_control(b):
+            parts.append(b)
+    except OSError:
+        pass
+    local = str(HOME / ".local" / "bin")
+    if local and not _has_control(local):
+        parts.append(local)
     seen: set[str] = set()
     out: list[str] = []
     for p in parts:
@@ -421,11 +588,21 @@ def _service_path() -> str:
 
 
 def service_unit_text() -> str:
-    env = [f"PATH={_service_path()}"]
+    env_lines = ""
+    path_line = _systemd_env("PATH", _service_path())
+    if path_line:
+        env_lines += path_line + "\n"
     op = omarchy_path()
-    if op != PACKAGED_OMARCHY:
-        env.append(f"OMARCHY_PATH={op}")
-    env_lines = "".join(f"Environment={line}\n" for line in env)
+    op_text = str(op)
+    if op != PACKAGED_OMARCHY and op_text and not _has_control(op_text):
+        om_line = _systemd_env("OMARCHY_PATH", op_text)
+        if om_line:
+            env_lines += om_line + "\n"
+    cli = str(PLUGIN_CLI)
+    if not cli or _has_control(cli):
+        exec_start = "ExecStart=/usr/bin/false"
+    else:
+        exec_start = f'ExecStart="{systemd_escape(cli)}" scan --json'
     return (
         "[Unit]\n"
         "Description=Scan Omarchy extras for a rebuild recipe\n"
@@ -434,19 +611,26 @@ def service_unit_text() -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"{env_lines}"
-        f"ExecStart={PLUGIN_CLI} scan --json\n"
+        f"{exec_start}\n"
         "Nice=10\n"
         "TimeoutStartSec=5min\n"
+        "NoNewPrivileges=yes\n"
+        "PrivateTmp=yes\n"
+        "LockPersonality=yes\n"
+        "RestrictSUIDSGID=yes\n"
     )
 
 
 def timer_unit_text() -> str:
+    cal = schedule().replace("%", "%%")
+    if _has_control(cal) or "\\" in cal:
+        cal = DEFAULT_SCHEDULE
     return (
         "[Unit]\n"
         "Description=Daily Rebuild extras scan\n"
         "\n"
         "[Timer]\n"
-        f"OnCalendar={schedule()}\n"
+        f"OnCalendar={cal}\n"
         "Persistent=true\n"
         "RandomizedDelaySec=10m\n"
         "\n"
@@ -474,22 +658,30 @@ def write_unit(name: str, content: str) -> bool:
     return True
 
 
-def ensure_timer() -> None:
-    changed = write_unit(SERVICE_UNIT, service_unit_text())
-    changed = write_unit(TIMER_UNIT, timer_unit_text()) or changed
-    if changed:
-        subprocess.run(
-            ["systemctl", "--user", "daemon-reload"],
+def _systemctl(*args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", *args],
             check=False,
             capture_output=True,
             timeout=15,
         )
-    subprocess.run(
-        ["systemctl", "--user", "enable", "--now", TIMER_UNIT],
-        check=False,
-        capture_output=True,
-        timeout=15,
-    )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def ensure_timer() -> None:
+    changed = write_unit(SERVICE_UNIT, service_unit_text())
+    changed = write_unit(TIMER_UNIT, timer_unit_text()) or changed
+    if changed:
+        _systemctl("daemon-reload")
+    need_enable = changed
+    if not need_enable:
+        proc = _systemctl("is-enabled", TIMER_UNIT)
+        if proc is None or proc.returncode != 0:
+            need_enable = True
+    if need_enable:
+        _systemctl("enable", "--now", TIMER_UNIT)
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -564,25 +756,33 @@ def build_scan() -> dict:
     items: list[dict] = []
     commands: list[str] = []
 
+    skips: list[str] = []
+
     if channel and channel != "unknown":
-        cmd = shell_join(["omarchy", "channel", "set", channel])
-        items.append({
-            "kind": "channel",
-            "id": "channel",
-            "label": "Release channel",
-            "detail": channel,
-            "command": cmd,
-        })
-        commands.append(cmd)
+        if not valid_theme_or_channel(channel):
+            skips.append(shell_comment("skipped invalid channel", channel))
+        else:
+            cmd = shell_join(["omarchy", "channel", "set", channel])
+            items.append({
+                "kind": "channel",
+                "id": "channel",
+                "label": "Release channel",
+                "detail": channel,
+                "command": cmd,
+            })
+            commands.append(cmd)
 
     if theme:
-        items.append({
-            "kind": "theme",
-            "id": "theme",
-            "label": "Theme",
-            "detail": theme,
-            "command": shell_join(["omarchy", "theme", "set", theme]),
-        })
+        if not valid_theme_or_channel(theme):
+            skips.append(shell_comment("skipped invalid theme", theme))
+        else:
+            items.append({
+                "kind": "theme",
+                "id": "theme",
+                "label": "Theme",
+                "detail": theme,
+                "command": shell_join(["omarchy", "theme", "set", theme]),
+            })
 
     for spec in INSTALLS:
         present = [pkg for pkg in spec["packages"] if pkg in installed]
@@ -607,6 +807,9 @@ def build_scan() -> dict:
             continue
         if pkg in CORE_SKIP:
             skipped_core.append(pkg)
+            continue
+        if not valid_package(pkg):
+            skips.append(shell_comment("skipped invalid package", pkg))
             continue
         extra_explicit.append(pkg)
 
@@ -642,13 +845,19 @@ def build_scan() -> dict:
         pid = str(plugin.get("id") or "")
         if not pid or pid in covered_plugins or pid == "ricardo.rebuild":
             continue
+        if not valid_plugin_id(pid):
+            skips.append(shell_comment("skipped invalid plugin", pid))
+            continue
         url = plugin_git_url(pid)
         name = str(plugin.get("name") or pid)
         if url:
             cmd = shell_join(["omarchy", "plugin", "add", url])
             detail = url
         else:
-            cmd = f"# plugin {pid} has no git remote; copy ~/.config/omarchy/plugins/{pid}"
+            cmd = shell_comment(
+                "plugin has no git remote; copy",
+                str(plugins_dir() / pid),
+            )
             detail = "no git remote"
         items.append({
             "kind": "plugin",
@@ -662,19 +871,23 @@ def build_scan() -> dict:
             commands.append(cmd)
             if plugin.get("enabled"):
                 commands.append(shell_join(["omarchy", "plugin", "enable", pid]))
+        else:
+            commands.append(cmd)
 
     extra_count = sum(1 for it in items if it["kind"] in ("install", "package", "plugin"))
+    commands.extend(skips)
+    live_path = str(omarchy_path())
     payload = {
         "ok": True,
         "scanned_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "hostname": os.uname().nodename,
-        "omarchy_version": version,
-        "channel": channel,
-        "omarchy_path": str(omarchy_path()),
+        "hostname": _token(os.uname().nodename) or "",
+        "omarchy_version": _token(version) or "",
+        "channel": channel if valid_theme_or_channel(channel) else "",
+        "omarchy_path": live_path if live_path and not _has_control(live_path) else "",
         "iso_source": str(iso_dir),
         "schedule": schedule(),
         "schedule_display": schedule_display(),
-        "theme": theme,
+        "theme": theme if valid_theme_or_channel(theme) else "",
         "extra_count": extra_count,
         "commands": commands,
         "items": items,
@@ -688,15 +901,6 @@ def build_scan() -> dict:
         },
     }
     return payload
-
-
-def _token(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text or any(c in text for c in "\n\r"):
-        return None
-    return text
 
 
 def _install_spec(item_id: object) -> dict | None:
@@ -719,13 +923,14 @@ def _plugin_remote_from_item(item: dict) -> str | None:
             continue
         if text == "no git remote":
             return ""
-        if "://" in text or text.startswith("git@"):
-            return sanitize_git_url(text)
+        cleaned = sanitize_git_url(text)
+        if cleaned:
+            return cleaned
     return None
 
 
 def rebuild_recipe(payload: dict) -> dict | None:
-    """Rebuild commands from item ids/urls/packages. None means force a rescan."""
+    """Rebuild commands from item ids/urls/packages. Invalid items are skipped."""
     if not isinstance(payload, dict):
         return None
     items = payload.get("items")
@@ -737,27 +942,32 @@ def rebuild_recipe(payload: dict) -> dict | None:
     repo_pkgs: list[str] = []
     aur_pkgs: list[str] = []
     plugin_cmds: list[str] = []
+    skips: list[str] = []
     for raw in items:
         if not isinstance(raw, dict):
-            return None
+            skips.append(shell_comment("skipped invalid item", ""))
+            continue
         item = dict(raw)
         kind = item.get("kind")
         if kind == "channel":
             channel = _token(item.get("detail"))
-            if channel is None or channel == "unknown":
-                return None
+            if channel is None or channel == "unknown" or not valid_theme_or_channel(channel):
+                skips.append(shell_comment("skipped invalid channel", item.get("detail")))
+                continue
             cmd = shell_join(["omarchy", "channel", "set", channel])
             item["command"] = cmd
             channel_cmds.append(cmd)
         elif kind == "theme":
             theme = _token(item.get("detail"))
-            if theme is None:
-                return None
+            if theme is None or not valid_theme_or_channel(theme):
+                skips.append(shell_comment("skipped invalid theme", item.get("detail")))
+                continue
             item["command"] = shell_join(["omarchy", "theme", "set", theme])
         elif kind == "install":
             spec = _install_spec(item.get("id"))
             if spec is None:
-                return None
+                skips.append(shell_comment("skipped invalid install", item.get("id")))
+                continue
             cmd = spec["command"]
             item["command"] = cmd
             item["detail"] = cmd
@@ -765,8 +975,9 @@ def rebuild_recipe(payload: dict) -> dict | None:
         elif kind == "package":
             pkg = _token(item.get("id"))
             origin = item.get("origin")
-            if pkg is None or origin not in ("repo", "aur"):
-                return None
+            if pkg is None or not valid_package(pkg) or origin not in ("repo", "aur"):
+                skips.append(shell_comment("skipped invalid package", item.get("id")))
+                continue
             if origin == "aur":
                 cmd = shell_join(["omarchy", "pkg", "aur", "add", pkg])
                 aur_pkgs.append(pkg)
@@ -777,8 +988,9 @@ def rebuild_recipe(payload: dict) -> dict | None:
         elif kind == "plugin":
             pid = _token(item.get("id"))
             remote = _plugin_remote_from_item(item)
-            if pid is None or remote is None:
-                return None
+            if pid is None or not valid_plugin_id(pid):
+                skips.append(shell_comment("skipped invalid plugin", item.get("id")))
+                continue
             if remote:
                 cmd = shell_join(["omarchy", "plugin", "add", remote])
                 item["command"] = cmd
@@ -788,13 +1000,15 @@ def rebuild_recipe(payload: dict) -> dict | None:
                 if item.get("enabled"):
                     plugin_cmds.append(shell_join(["omarchy", "plugin", "enable", pid]))
             else:
-                item["command"] = (
-                    f"# plugin {pid} has no git remote; "
-                    f"copy ~/.config/omarchy/plugins/{pid}"
+                item["command"] = shell_comment(
+                    "plugin has no git remote; copy",
+                    str(plugins_dir() / pid),
                 )
                 item["detail"] = "no git remote"
+                plugin_cmds.append(item["command"])
         else:
-            return None
+            skips.append(shell_comment("skipped invalid item", kind))
+            continue
         new_items.append(item)
     commands: list[str] = []
     commands.extend(channel_cmds)
@@ -804,6 +1018,7 @@ def rebuild_recipe(payload: dict) -> dict | None:
     if aur_pkgs:
         commands.append(shell_join(["omarchy", "pkg", "aur", "add", *aur_pkgs]))
     commands.extend(plugin_cmds)
+    commands.extend(skips)
     out = dict(payload)
     out.pop("script", None)
     out["items"] = new_items
@@ -825,30 +1040,52 @@ def prepared_recipe() -> dict:
     return rebuilt
 
 
+def _live_or_validated(live: object, cached: object) -> str:
+    live_tok = _token(live) if isinstance(live, str) else None
+    if live_tok:
+        return live_tok
+    return _token(cached) or ""
+
+
 def render_script(payload: dict) -> str:
+    hostname = _live_or_validated(os.uname().nodename, payload.get("hostname"))
+    scanned = _token(payload.get("scanned_at")) or ""
+    version = _live_or_validated(current_version(), payload.get("omarchy_version"))
+    live_channel = current_channel()
+    if valid_theme_or_channel(live_channel) and live_channel != "unknown":
+        channel = live_channel
+    else:
+        cached_channel = _token(payload.get("channel")) or ""
+        channel = cached_channel if valid_theme_or_channel(cached_channel) else ""
+    live_path = str(omarchy_path())
+    path = live_path if live_path and not _has_control(live_path) else ""
+    live_theme = current_theme()
+    if valid_theme_or_channel(live_theme):
+        theme = live_theme
+    else:
+        cached_theme = _token(payload.get("theme")) or ""
+        theme = cached_theme if valid_theme_or_channel(cached_theme) else ""
     lines = [
         "#!/usr/bin/env bash",
-        "# Rebuild extras for host %s" % payload.get("hostname", ""),
-        "# Generated %s" % payload.get("scanned_at", ""),
-        "# Omarchy %s  channel %s" % (
-            payload.get("omarchy_version", ""),
-            payload.get("channel", ""),
-        ),
+        shell_comment("Rebuild extras for host", hostname),
+        shell_comment("Generated", scanned),
+        shell_comment("Omarchy", f"{version}  channel {channel}".strip()),
         "# This does not restore /etc, /boot, or home. Pair with a volume backup and a home backup.",
         "set -euo pipefail",
         "",
     ]
-    path = payload.get("omarchy_path") or ""
     if path and path != "/usr/share/omarchy":
         lines += [
-            "# This machine ran a linked Omarchy checkout:",
-            f"#   {path}",
+            shell_comment("This machine ran a linked Omarchy checkout", ""),
+            shell_comment("", path),
             "",
         ]
-    theme = payload.get("theme") or ""
     if theme:
         lines += [
-            f"# Theme was {theme} (custom themes live in ~/.config/omarchy/themes).",
+            shell_comment(
+                "Theme was",
+                f"{theme} (custom themes live in ~/.config/omarchy/themes).",
+            ),
             "",
         ]
     commands = payload.get("commands") or []
@@ -856,7 +1093,10 @@ def render_script(payload: dict) -> str:
         lines.append("echo 'Nothing extra to install.'")
     else:
         for cmd in commands:
-            lines.append(cmd)
+            if isinstance(cmd, str) and cmd.startswith("#"):
+                lines.append(cmd.splitlines()[0] if cmd else "#")
+            elif isinstance(cmd, str):
+                lines.append(cmd)
     lines.append("")
     return "\n".join(lines)
 
@@ -866,6 +1106,17 @@ def persist(payload: dict) -> dict:
     ensure_private_dir(STATE_DIR)
     payload = dict(payload)
     payload.pop("script", None)
+    payload["hostname"] = _token(os.uname().nodename) or _token(payload.get("hostname")) or ""
+    payload["scanned_at"] = _token(payload.get("scanned_at")) or ""
+    payload["omarchy_version"] = _token(payload.get("omarchy_version")) or ""
+    ch = _token(payload.get("channel")) or ""
+    payload["channel"] = ch if valid_theme_or_channel(ch) else ""
+    th = _token(payload.get("theme")) or ""
+    payload["theme"] = th if valid_theme_or_channel(th) else ""
+    path = payload.get("omarchy_path")
+    payload["omarchy_path"] = (
+        path if isinstance(path, str) and path and not _has_control(path) else ""
+    )
     text = json.dumps(payload, indent=2) + "\n"
     write_private(MANIFEST_PATH, text, mode=0o600)
     write_private(STATUS_PATH, text, mode=0o600)
@@ -879,10 +1130,7 @@ def load_status() -> dict | None:
     if not STATUS_PATH.is_file() and not MANIFEST_PATH.is_file():
         return None
     path = STATUS_PATH if STATUS_PATH.is_file() else MANIFEST_PATH
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _load_json_object(path)
 
 
 def _chmod(path: Path, mode: int) -> None:
@@ -986,7 +1234,10 @@ def cmd_copy() -> int:
 
 
 def cmd_export() -> int:
-    dest = export_dir()
+    try:
+        dest = export_dir()
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
     if dest is None:
         print(
             "Set export_dir in ~/.config/omarchy-rebuild/config.json "
@@ -995,12 +1246,23 @@ def cmd_export() -> int:
         )
         return 1
     prepared_recipe()
-    dest.mkdir(parents=True, exist_ok=True)
-    dirfd = open_dir(dest, create=True, private=False)
     try:
+        dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dirfd = os.open(os.path.realpath(dest), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        print(f"cannot open export_dir: {exc}", file=sys.stderr)
+        return 1
+    try:
+        mode = stat.S_IMODE(os.fstat(dirfd).st_mode)
+        if (mode & stat.S_IWOTH) and not (mode & stat.S_ISVTX):
+            print(
+                "export_dir is world-writable without the sticky bit",
+                file=sys.stderr,
+            )
+            return 1
         write_in_dir(dirfd, "manifest.json", MANIFEST_PATH.read_bytes(), 0o600)
         write_in_dir(dirfd, "rebuild.sh", SCRIPT_PATH.read_bytes(), 0o700)
-        host = os.uname().nodename
+        host = _token(os.uname().nodename) or "unknown"
         readme = (
             f"Omarchy rebuild extras for host {host}\n"
             "Run rebuild.sh on a fresh Omarchy install after the ISO.\n"

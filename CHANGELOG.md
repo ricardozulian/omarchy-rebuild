@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.7
+
+- Shell comments (hostname, scanned_at, version, channel, checkout path, theme, plugin notes) strip control characters, stay on one `# ` line, and take hostname/version from live or validated values.
+- Package names, plugin ids, themes, channels, and git remotes are validated on scan and on cache rebuild. Invalid items are skipped with a comment instead of copied onto the command line or forcing a rescan loop.
+- Git remotes allow only http(s)/ssh/git/scp-style URLs; `ext::`, `file:`, leading `-`, and `https://host:badport` are rejected without raising.
+- Plugin git lookups require a valid id whose resolved path stays inside the plugins directory.
+- systemd user units quote `Environment=` / `ExecStart=`, omit an invalid `OMARCHY_PATH`, put system PATH first, add hardening directives, and validate `OnCalendar` with `systemd-analyze calendar`. `ensure_timer` enables the timer only when a unit file changed or `is-enabled` fails.
+- Export requires an absolute destination, creates it `0700`, and refuses a world-writable directory without the sticky bit.
+- JSON cache/config files larger than 5 MB, or that fail to parse, are refused. `run()` decodes with `errors="replace"` and treats `OSError` as empty output.
+
 ## 1.0.6
 
 - Copy and Export rebuild `rebuild.sh` from validated item fields (plugin id, cleaned remote, packages) through `shell_join`. A legacy cache that still stores an unquoted command is never copied as-is; if it cannot be rebuilt, those actions rescan instead.
