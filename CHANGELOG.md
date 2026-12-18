@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.10
+
+- Exported `rebuild.sh` checks at run time that it is still at the path recorded at export, that every ancestor from `/` is a real directory owned by the exporting user or root and not group- or world-writable unless sticky, and that the script is a regular file owned by that user and not group- or world-writable. The README notes these checks.
+
 ## 1.0.9
 
 - Export advertises the path of the opened private directory (bound with a no-follow walk so it still names that inode) rather than concatenating the original `export_dir` string. README shell instructions quote those paths with `shlex.quote`.

@@ -1060,5 +1060,86 @@ class ExportDirPrivacy(unittest.TestCase):
             self.assertIn(shlex.quote(str(script.resolve())), ls_line)
 
 
+def _run_exported(script: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class ExportRuntimeCheck(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def _export(self, raw: Path) -> tuple[Path, Path, Path]:
+        _point_mod(self.m, raw)
+        dest = raw / "export"
+        dest.mkdir()
+        os.chmod(dest, 0o755)
+        self.m.USER_CONFIG_PATH.write_text(
+            json.dumps({"export_dir": str(dest)}), encoding="utf-8"
+        )
+        _seed_recipe(self.m)
+        with patch.object(self.m, "ensure_timer"):
+            rc = self.m.cmd_export()
+        self.assertEqual(rc, 0)
+        sub = _export_subs(dest)[0]
+        script = sub / "rebuild.sh"
+        self.assertTrue(script.is_file())
+        return dest, sub, script
+
+    def test_untouched_export_runs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _dest, _sub, script = self._export(Path(raw))
+            syn = subprocess.run(
+                ["bash", "-n", str(script)], capture_output=True, text=True
+            )
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+            ran = _run_exported(script)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertIn("Nothing extra to install", ran.stdout)
+
+    def test_refuses_when_ancestor_is_symlink(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest, _sub, script = self._export(Path(raw))
+            advertised = str(script.resolve())
+            moved = dest.parent / "export.real"
+            dest.rename(moved)
+            os.symlink(moved, dest)
+            ran = _run_exported(Path(advertised))
+            self.assertNotEqual(ran.returncode, 0)
+            self.assertIn("refused to run", ran.stderr)
+
+    def test_refuses_when_ancestor_is_group_writable(self):
+        with tempfile.TemporaryDirectory() as raw:
+            dest, _sub, script = self._export(Path(raw))
+            os.chmod(dest, 0o775)
+            ran = _run_exported(script)
+            self.assertNotEqual(ran.returncode, 0)
+            self.assertIn("refused to run", ran.stderr)
+            self.assertIn("writable", ran.stderr)
+
+    def test_refuses_when_script_is_moved(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _dest, _sub, script = self._export(Path(raw))
+            other = Path(raw) / "elsewhere"
+            other.mkdir()
+            moved = other / "rebuild.sh"
+            os.rename(script, moved)
+            os.chmod(moved, 0o700)
+            ran = _run_exported(moved)
+            self.assertNotEqual(ran.returncode, 0)
+            self.assertIn("refused to run", ran.stderr)
+
+    def test_readme_mentions_runtime_checks(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _dest, sub, _script = self._export(Path(raw))
+            text = (sub / "README.txt").read_text(encoding="utf-8")
+            self.assertIn("checks that it is still at this path", text)
+            self.assertIn("ls -ld", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
