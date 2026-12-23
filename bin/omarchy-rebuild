@@ -4,6 +4,7 @@
 status --json reads the last scan (cheap; the bar can poll it).
 scan walks pacman, plugins, and known omarchy-install fingerprints, then
 writes ~/.config/omarchy-rebuild/{manifest.json,rebuild.sh}.
+install writes and enables the optional daily user timer; uninstall removes it.
 """
 from __future__ import annotations
 
@@ -896,6 +897,14 @@ def ensure_timer() -> None:
         _systemctl("enable", "--now", TIMER_UNIT)
 
 
+def timer_is_enabled() -> bool:
+    """Read-only: True when the user timer is enabled. Missing systemctl is False."""
+    proc = _systemctl("is-enabled", TIMER_UNIT)
+    if proc is None:
+        return False
+    return proc.returncode == 0
+
+
 def ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     fd = os.open(os.fspath(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1113,6 +1122,7 @@ def build_scan() -> dict:
         "iso_source": str(iso_dir),
         "schedule": schedule(),
         "schedule_display": schedule_display(),
+        "timer_enabled": timer_is_enabled(),
         "theme": theme if valid_theme_or_channel(theme) else "",
         "extra_count": extra_count,
         "commands": commands,
@@ -1429,21 +1439,21 @@ def harden_cache(payload: dict | None) -> dict | None:
 
 def cmd_scan() -> dict:
     payload = persist(sanitize_payload(build_scan()))
-    ensure_timer()
     return payload
 
 
 def cmd_status() -> dict:
     cached = harden_cache(load_status())
-    ensure_timer()
     if cached:
         cached["ok"] = True
         cached["cached"] = True
         cached["schedule"] = schedule()
         cached["schedule_display"] = schedule_display()
+        cached["timer_enabled"] = timer_is_enabled()
         return cached
     payload = cmd_scan()
     payload["cached"] = False
+    payload["timer_enabled"] = timer_is_enabled()
     return payload
 
 
@@ -1617,6 +1627,37 @@ def cmd_install() -> int:
     return 0
 
 
+def _remove_unit_file(name: str) -> bool:
+    path = SYSTEMD_DIR / name
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            return True
+    except OSError as exc:
+        print(f"cannot remove {path}: {exc}", file=sys.stderr)
+    return False
+
+
+def cmd_uninstall() -> int:
+    _systemctl("disable", "--now", TIMER_UNIT)
+    removed = [name for name in (TIMER_UNIT, SERVICE_UNIT) if _remove_unit_file(name)]
+    _systemctl("daemon-reload")
+    if removed:
+        print(f"disabled {TIMER_UNIT}; removed {', '.join(removed)}")
+    else:
+        print(f"{TIMER_UNIT} is not installed")
+    return 0
+
+
+def cmd_timer_status(json_mode: bool) -> int:
+    enabled = timer_is_enabled()
+    if json_mode:
+        print(json.dumps({"ok": True, "timer_enabled": enabled, "unit": TIMER_UNIT}))
+    else:
+        print("enabled" if enabled else "disabled")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
     json_mode = False
@@ -1632,7 +1673,9 @@ def main(argv: list[str]) -> int:
             "omarchy-rebuild copy\n"
             "omarchy-rebuild export\n"
             "omarchy-rebuild open\n"
-            "omarchy-rebuild install"
+            "omarchy-rebuild install\n"
+            "omarchy-rebuild uninstall\n"
+            "omarchy-rebuild timer-status [--json]"
         )
         return 0
 
@@ -1652,6 +1695,10 @@ def main(argv: list[str]) -> int:
         return cmd_open()
     if cmd == "install":
         return cmd_install()
+    if cmd == "uninstall":
+        return cmd_uninstall()
+    if cmd == "timer-status":
+        return cmd_timer_status(json_mode)
     print(f"unknown command: {cmd}", file=sys.stderr)
     return 2
 

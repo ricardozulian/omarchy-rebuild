@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11
+
+- The daily systemd user timer is off by default. `status` and `scan` (including the bar poll, opening the panel, and Refresh) no longer write, reload, enable, or disable units. Enable it with `omarchy-rebuild install` or the panel's "Enable daily scan"; remove it with `omarchy-rebuild uninstall` or "Disable daily scan". `timer-status` reports whether the timer is enabled. A timer enabled by an earlier version stays enabled until uninstall.
+
 ## 1.0.10
 
 - Exported `rebuild.sh` checks at run time that it is still at the path recorded at export, that every ancestor from `/` is a real directory owned by the exporting user or root and not group- or world-writable unless sticky, and that the script is a regular file owned by that user and not group- or world-writable. The README notes these checks.

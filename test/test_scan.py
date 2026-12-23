@@ -160,6 +160,28 @@ class DailyTimer(unittest.TestCase):
             service = (Path(raw) / "omarchy-rebuild.service").read_text(encoding="utf-8")
             self.assertIn("scan --json", service)
 
+    def test_install_writes_and_enables(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.m.SYSTEMD_DIR = Path(raw)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                class R:
+                    returncode = 0
+                    stdout = b""
+                    stderr = b""
+                return R()
+
+            with patch.object(self.m.subprocess, "run", side_effect=fake_run):
+                rc = self.m.cmd_install()
+            self.assertEqual(rc, 0)
+            self.assertTrue((Path(raw) / "omarchy-rebuild.timer").is_file())
+            self.assertTrue((Path(raw) / "omarchy-rebuild.service").is_file())
+            self.assertTrue(
+                any(cmd[:4] == ["systemctl", "--user", "enable", "--now"] for cmd in calls)
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

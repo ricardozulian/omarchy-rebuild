@@ -758,6 +758,25 @@ class CacheValidation(unittest.TestCase):
             self.assertEqual(self.m.load_user_config(), {})
 
 
+def _systemctl_mutators(calls: list[list[str]]) -> list[list[str]]:
+    out = []
+    for cmd in calls:
+        if not cmd or cmd[0] != "systemctl":
+            continue
+        if any(part in ("enable", "disable", "daemon-reload", "start", "stop") for part in cmd):
+            out.append(cmd)
+    return out
+
+
+def _unit_files(m) -> list[Path]:
+    found = []
+    for name in (m.TIMER_UNIT, m.SERVICE_UNIT):
+        path = m.SYSTEMD_DIR / name
+        if path.exists() or path.is_symlink():
+            found.append(path)
+    return found
+
+
 class StatusPoll(unittest.TestCase):
     def test_second_status_makes_no_enable_call(self):
         m = load_mod()
@@ -772,8 +791,8 @@ class StatusPoll(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 calls.append(list(cmd))
                 class R:
-                    returncode = 0
-                    stdout = b"enabled\n"
+                    returncode = 1
+                    stdout = b"disabled\n"
                     stderr = b""
 
                 return R()
@@ -783,19 +802,201 @@ class StatusPoll(unittest.TestCase):
             ), patch.object(m, "current_version", return_value="1"), patch.object(
                 m, "current_theme", return_value="tokyo"
             ), patch.object(m, "omarchy_path", return_value=Path("/usr/share/omarchy")):
-                m.cmd_status()
-                enables_first = [
-                    c for c in calls if c[:4] == ["systemctl", "--user", "enable", "--now"]
-                ]
+                first = m.cmd_status()
+                self.assertEqual(_systemctl_mutators(calls), [])
+                self.assertEqual(_unit_files(m), [])
+                self.assertIn("timer_enabled", first)
                 n = len(calls)
-                m.cmd_status()
-                enables_second = [
-                    c
-                    for c in calls[n:]
-                    if c[:4] == ["systemctl", "--user", "enable", "--now"]
-                ]
-            self.assertTrue(enables_first)
-            self.assertEqual(enables_second, [])
+                second = m.cmd_status()
+                self.assertEqual(_systemctl_mutators(calls[n:]), [])
+                self.assertEqual(_unit_files(m), [])
+                self.assertIn("timer_enabled", second)
+
+    def test_status_without_cache_falls_back_to_scan_without_units(self):
+        m = load_mod()
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(m, Path(raw))
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                text = bool(kwargs.get("text"))
+                class R:
+                    returncode = 1
+                    stdout = "" if text else b""
+                    stderr = "" if text else b""
+
+                return R()
+
+            with patch.object(m.subprocess, "run", side_effect=fake_run), patch.object(
+                m, "explicit_packages", return_value=[]
+            ), patch.object(m, "foreign_packages", return_value=set()), patch.object(
+                m, "installed_set", return_value=set()
+            ), patch.object(m, "iso_packages", return_value=set()), patch.object(
+                m, "iso_install_dir", return_value=Path("/usr/share/omarchy/install")
+            ), patch.object(m, "plugin_list", return_value=[]), patch.object(
+                m, "current_channel", return_value="stable"
+            ), patch.object(m, "current_version", return_value="1"), patch.object(
+                m, "current_theme", return_value="tokyo"
+            ), patch.object(m, "omarchy_path", return_value=Path("/usr/share/omarchy")):
+                out = m.cmd_status()
+            self.assertTrue(out.get("ok"))
+            self.assertFalse(out.get("cached"))
+            self.assertEqual(_systemctl_mutators(calls), [])
+            self.assertEqual(_unit_files(m), [])
+            self.assertFalse(m.SYSTEMD_DIR.exists())
+
+    def test_scan_makes_no_unit_writes_or_enable_calls(self):
+        m = load_mod()
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(m, Path(raw))
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                text = bool(kwargs.get("text"))
+                class R:
+                    returncode = 1
+                    stdout = "" if text else b""
+                    stderr = "" if text else b""
+
+                return R()
+
+            with patch.object(m.subprocess, "run", side_effect=fake_run), patch.object(
+                m, "explicit_packages", return_value=[]
+            ), patch.object(m, "foreign_packages", return_value=set()), patch.object(
+                m, "installed_set", return_value=set()
+            ), patch.object(m, "iso_packages", return_value=set()), patch.object(
+                m, "iso_install_dir", return_value=Path("/usr/share/omarchy/install")
+            ), patch.object(m, "plugin_list", return_value=[]), patch.object(
+                m, "current_channel", return_value="stable"
+            ), patch.object(m, "current_version", return_value="1"), patch.object(
+                m, "current_theme", return_value="tokyo"
+            ), patch.object(m, "omarchy_path", return_value=Path("/usr/share/omarchy")):
+                out = m.cmd_scan()
+            self.assertTrue(out.get("ok"))
+            self.assertEqual(_systemctl_mutators(calls), [])
+            self.assertEqual(_unit_files(m), [])
+            self.assertFalse((m.SYSTEMD_DIR / m.TIMER_UNIT).exists())
+            self.assertFalse((m.SYSTEMD_DIR / m.SERVICE_UNIT).exists())
+
+
+class TimerLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_install_writes_and_enables(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                class R:
+                    returncode = 0
+                    stdout = b""
+                    stderr = b""
+
+                return R()
+
+            with patch.object(self.m.subprocess, "run", side_effect=fake_run):
+                rc = self.m.cmd_install()
+            self.assertEqual(rc, 0)
+            self.assertTrue((self.m.SYSTEMD_DIR / self.m.TIMER_UNIT).is_file())
+            self.assertTrue((self.m.SYSTEMD_DIR / self.m.SERVICE_UNIT).is_file())
+            self.assertTrue(
+                any(c[:3] == ["systemctl", "--user", "daemon-reload"] for c in calls)
+            )
+            self.assertTrue(
+                any(c[:4] == ["systemctl", "--user", "enable", "--now"] for c in calls)
+            )
+
+    def test_uninstall_disables_removes_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            self.m.SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
+            (self.m.SYSTEMD_DIR / self.m.TIMER_UNIT).write_text("timer\n", encoding="utf-8")
+            (self.m.SYSTEMD_DIR / self.m.SERVICE_UNIT).write_text("service\n", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_systemctl(*args: str):
+                calls.append(["systemctl", "--user", *args])
+                class R:
+                    returncode = 0
+                    stdout = b""
+                    stderr = b""
+
+                return R()
+
+            with patch.object(self.m, "_systemctl", side_effect=fake_systemctl):
+                rc = self.m.cmd_uninstall()
+                self.assertEqual(rc, 0)
+                self.assertFalse((self.m.SYSTEMD_DIR / self.m.TIMER_UNIT).exists())
+                self.assertFalse((self.m.SYSTEMD_DIR / self.m.SERVICE_UNIT).exists())
+                self.assertTrue(
+                    any(c[:4] == ["systemctl", "--user", "disable", "--now"] for c in calls)
+                )
+                self.assertTrue(
+                    any(c[:3] == ["systemctl", "--user", "daemon-reload"] for c in calls)
+                )
+                n = len(calls)
+                rc2 = self.m.cmd_uninstall()
+            self.assertEqual(rc2, 0)
+            self.assertFalse((self.m.SYSTEMD_DIR / self.m.TIMER_UNIT).exists())
+            self.assertFalse((self.m.SYSTEMD_DIR / self.m.SERVICE_UNIT).exists())
+            self.assertTrue(
+                any(c[:4] == ["systemctl", "--user", "disable", "--now"] for c in calls[n:])
+            )
+
+    def test_timer_status_is_read_only(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _point_mod(self.m, Path(raw))
+            self.m.SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
+            timer = self.m.SYSTEMD_DIR / self.m.TIMER_UNIT
+            service = self.m.SYSTEMD_DIR / self.m.SERVICE_UNIT
+            timer.write_text("keep-timer\n", encoding="utf-8")
+            service.write_text("keep-service\n", encoding="utf-8")
+            before = {
+                timer: timer.read_text(encoding="utf-8"),
+                service: service.read_text(encoding="utf-8"),
+            }
+            calls: list[list[str]] = []
+
+            def fake_systemctl(*args: str):
+                calls.append(["systemctl", "--user", *args])
+                class R:
+                    returncode = 0 if args[:1] == ("is-enabled",) else 1
+                    stdout = b"enabled\n"
+                    stderr = b""
+
+                return R()
+
+            with patch.object(self.m, "_systemctl", side_effect=fake_systemctl):
+                self.assertTrue(self.m.timer_is_enabled())
+                rc = self.m.cmd_timer_status(False)
+            self.assertEqual(rc, 0)
+            self.assertEqual(timer.read_text(encoding="utf-8"), before[timer])
+            self.assertEqual(service.read_text(encoding="utf-8"), before[service])
+            self.assertEqual(_systemctl_mutators(calls), [])
+            self.assertTrue(all(c[2] == "is-enabled" for c in calls))
+
+            def fake_disabled(*args: str):
+                calls.append(["systemctl", "--user", *args])
+                class R:
+                    returncode = 1
+                    stdout = b"disabled\n"
+                    stderr = b""
+
+                return R()
+
+            calls.clear()
+            with patch.object(self.m, "_systemctl", side_effect=fake_disabled):
+                self.assertFalse(self.m.timer_is_enabled())
+            self.assertEqual(_systemctl_mutators(calls), [])
+            self.assertEqual(timer.read_text(encoding="utf-8"), "keep-timer\n")
+
+            with patch.object(self.m, "_systemctl", return_value=None):
+                self.assertFalse(self.m.timer_is_enabled())
 
 
 class ExportDirValidation(unittest.TestCase):

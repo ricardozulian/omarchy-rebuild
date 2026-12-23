@@ -138,7 +138,7 @@ Panel {
 
         Text {
           width: parent.width
-          visible: RebuildStore.schedule !== ""
+          visible: RebuildStore.timerEnabled && RebuildStore.schedule !== ""
           bottomPadding: visible ? Style.space(8) : 0
           text: strings.t("panel.schedule").arg(RebuildStore.schedule)
           textFormat: Text.PlainText
@@ -213,6 +213,21 @@ Panel {
           foreground: root.foreground
           fontFamily: root.fontFamily
           onClicked: RebuildStore.scan()
+        }
+
+        MenuRow {
+          width: parent.width
+          label: RebuildStore.timerEnabled
+                 ? strings.t("action.disableDailyScan")
+                 : strings.t("action.enableDailyScan")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: {
+            if (RebuildStore.timerEnabled)
+              RebuildStore.disableDailyScan()
+            else
+              RebuildStore.enableDailyScan()
+          }
         }
 
         MenuRow {

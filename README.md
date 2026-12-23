@@ -48,13 +48,23 @@ Click the wrench in the bar. The panel lists extras and can:
 - **Copy rebuild script** — puts `rebuild.sh` on the clipboard
 - **Export recipe** — copies the recipe into a new owner-only folder under `export_dir` if you set one
 - **Refresh** — scan again
+- **Enable daily scan** / **Disable daily scan** — opt in or out of the background timer
 - **Open recipe folder** — `~/.config/omarchy-rebuild/`
 
 Right-click the icon to scan without opening the panel.
 
-A systemd user timer runs a full scan every day at **04:00** (`Persistent=true`,
-so a missed night runs after you log in). Opening the panel or the bar's
-status poll writes and enables the units. To change the hour:
+The daily timer is **off by default**. Opening the panel, Refresh, and the
+bar's status poll do not write, reload, enable, or disable systemd units.
+To run a full scan every day at **04:00**
+(`Persistent=true`, so a missed night runs after you log in), use the panel's
+**Enable daily scan** or:
+
+```bash
+~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild install
+```
+
+A timer that an earlier version enabled stays enabled until you disable it
+with **Disable daily scan** or `omarchy-rebuild uninstall`. To change the hour:
 
 ```json
 {
@@ -63,7 +73,7 @@ status poll writes and enables the units. To change the hour:
 }
 ```
 
-Then run `omarchy-rebuild install` (or Refresh).
+Then run `omarchy-rebuild install` again so the units pick up the new schedule.
 
 Written files (owner-only: directory `0700`, JSON `0600`, script `0700`):
 
@@ -95,9 +105,16 @@ The CLI lives inside the plugin, not on `PATH`:
 ```bash
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild scan
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild install
+~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild uninstall
+~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild timer-status
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild copy
 ~/.config/omarchy/plugins/ricardo.rebuild/bin/omarchy-rebuild export
 ```
+
+`timer-status` (and `timer-status --json`) reports whether the daily timer is
+enabled. `uninstall` runs `systemctl --user disable --now omarchy-rebuild.timer`,
+removes the user unit files if they exist, and reloads systemd. It is safe to
+run when nothing is installed.
 
 ## Security notes
 
@@ -109,7 +126,7 @@ It runs:
 - `pacman` and `expac` to list installed packages
 - `git config --get remote.origin.url` for third-party plugin remotes
 - `omarchy` (`channel`, `version`, `theme`, `plugin list`)
-- `systemctl --user` for the daily scan timer
+- `systemctl --user` for the optional daily scan timer (`install`, `uninstall`, and a read-only `is-enabled` check on status)
 - `systemd-analyze calendar` to check a custom timer schedule
 - `wl-copy` to copy the recipe
 - `xdg-open` to open the recipe folder

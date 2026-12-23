@@ -20,6 +20,8 @@ Singleton {
   property string theme: ""
   property string scannedAt: ""
   property string schedule: ""
+  property bool timerEnabled: false
+  property bool timerBusy: false
   property var items: []
   property var commands: []
   property string copiedState: ""
@@ -56,6 +58,7 @@ Singleton {
     root.schedule = payload.schedule_display
                     ? String(payload.schedule_display)
                     : (payload.schedule ? String(payload.schedule) : "")
+    root.timerEnabled = payload.timer_enabled === true
     root.items = payload.items || []
     root.commands = payload.commands || []
     root.loaded = true
@@ -84,6 +87,20 @@ Singleton {
 
   function openFolder() {
     openProc.running = true
+  }
+
+  function enableDailyScan() {
+    if (root.timerBusy)
+      return
+    root.timerBusy = true
+    installProc.running = true
+  }
+
+  function disableDailyScan() {
+    if (root.timerBusy)
+      return
+    root.timerBusy = true
+    uninstallProc.running = true
   }
 
   Process {
@@ -143,6 +160,44 @@ Singleton {
   Process {
     id: openProc
     command: [root.cli, "open"]
+  }
+
+  Process {
+    id: installProc
+    command: [root.cli, "install"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.timerBusy = false
+        root.refreshStatus()
+      }
+    }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        if (root.timerBusy) {
+          root.timerBusy = false
+          root.refreshStatus()
+        }
+      }
+    }
+  }
+
+  Process {
+    id: uninstallProc
+    command: [root.cli, "uninstall"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.timerBusy = false
+        root.refreshStatus()
+      }
+    }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        if (root.timerBusy) {
+          root.timerBusy = false
+          root.refreshStatus()
+        }
+      }
+    }
   }
 
   Timer {
